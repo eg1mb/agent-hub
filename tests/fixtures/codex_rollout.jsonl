@@ -1,0 +1,20 @@
+{"type":"session_meta","payload":{"id":"codex-sess-0178","session_id":"codex-sess-0178","originator":"codex_vscode","source":"vscode","thread_source":"user","cwd":"/tmp/ws"}}
+{"type":"turn_context","payload":{"turn_id":"turn-old","cwd":"/tmp/ws"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-old","item":{"type":"UserMessage","content":[{"type":"text","text":"Old turn question"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-old","item":{"type":"FileChange","changes":[{"path":"/tmp/ws/old.py","kind":"update"}]}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-old","last_agent_message":"Old turn finished."}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-01"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"<environment_context>\n  <cwd>/tmp/ws</cwd>\n</environment_context>"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"<external_codex_apps_context>meta</external_codex_apps_context>"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"<codex_internal_context>internal</codex_internal_context>"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"UserMessage","content":[{"type":"text","text":"Refactor Notion toggle builder"}]}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"tools.exec_command({cmd: 'rg -n foo'}); tools.web__run({q: 'notion'});"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"CommandExecution","command":["/bin/zsh","-lc","rg 'a\\|b' src 2>&1 | head -n 5"]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"CommandExecution","command":["/bin/zsh","-lc","python3 /tmp/ws/gen.py"]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"FileChange","changes":[{"path":"/tmp/ws/notion_client.py","kind":"update"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"McpToolCall","tool":"get_settings","arguments":{"scope":"all"}}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"McpToolCall","tool":"notion-create-pages","arguments":{"title":"Release Note"}}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"Extension","name":"web.search"}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"AgentMessage","phase":"commentary","content":[{"type":"text","text":"Intermediate thinking note."}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-01","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"text","text":"Refactored single-request Notion toggles."}]}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-01","last_agent_message":"Refactored single-request Notion toggles."}}

@@ -1,0 +1,5 @@
+{"type":"last-prompt","lastPrompt":"Implement path allowlist","sessionId":"cc-sess-001","entrypoint":"cli"}
+{"type":"user","uuid":"u-100","message":{"role":"user","content":"Implement path allowlist"},"entrypoint":"cli"}
+{"type":"assistant","uuid":"a-101","message":{"role":"assistant","content":[{"type":"text","text":"Adding allowlist config."},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"/tmp/ws/config.py"}},{"type":"tool_use","id":"tu-2","name":"Edit","input":{"file_path":"/tmp/ws/config.py"}},{"type":"tool_use","id":"tu-3","name":"Bash","input":{"command":"git status"}}]}}
+{"type":"user","uuid":"u-102","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-2","content":"ok"},{"type":"tool_result","tool_use_id":"tu-3","content":"clean"}]}}
+{"type":"assistant","uuid":"a-103","message":{"role":"assistant","content":[{"type":"text","text":"Initial response while background test runs."},{"type":"tool_use","id":"tu-4","name":"Bash","input":{"command":"python3 -m unittest"}}]},"entrypoint":"cli"}
