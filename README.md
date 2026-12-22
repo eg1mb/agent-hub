@@ -35,3 +35,11 @@ hub recent --all
 
 - **macOS (arm64)**: v1 검증 대상
 - **Linux / Windows**: 이식성 규칙(표준 경로 API, `fcntl`/`msvcrt` 잠금 분기, 무-셸 훅 명령)에 맞춰 구현되었으나 실기 테스트 전 **[미검증]**
+
+## 참고 (Inspired by)
+
+초기 Claude Code Stop 훅으로 Notion 데이터베이스에 작업 이력을 자동 기록하는 구조는 [ImcommIT(CodingVillainKor)](https://github.com/CodingVillainKor)의 *Claude Code × Notion* 유튜브 영상 시리즈에서 영감을 받아, 멀티에이전트 로컬 허브 및 비동기 워커 구조로 확장·재구성했습니다.
+
+- [Claude code X Notion (1편)](https://www.youtube.com/watch?v=B9xAVn0Rakc)
+- [Claude code X Notion 2 — Notion database setting](https://youtu.be/tCqVm_wakPo)
+- [Claude code X Notion 3 — Stop hook](https://www.youtube.com/watch?v=B2cDUYqmP6I)
