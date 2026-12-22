@@ -40,6 +40,6 @@ hub recent --all
 
 초기 Claude Code Stop 훅으로 Notion 데이터베이스에 작업 이력을 자동 기록하는 구조는 [ImcommIT(CodingVillainKor)](https://github.com/CodingVillainKor)의 *Claude Code × Notion* 유튜브 영상 시리즈에서 영감을 받아, 멀티에이전트 로컬 허브 및 비동기 워커 구조로 확장·재구성했습니다.
 
-- [Claude code X Notion (1편)](https://www.youtube.com/watch?v=B9xAVn0Rakc)
-- [Claude code X Notion 2 — Notion database setting](https://youtu.be/tCqVm_wakPo)
-- [Claude code X Notion 3 — Stop hook](https://www.youtube.com/watch?v=B2cDUYqmP6I)
+- [Claude code X Notion](https://www.youtube.com/watch?v=B9xAVn0Rakc) — Automatically summarize claude code works on notion by hook
+- [Claude code X Notion 2](https://www.youtube.com/watch?v=tCqVm_wakPo) — Notion database setting
+- [Claude code X Notion 3](https://www.youtube.com/watch?v=B2cDUYqmP6I) — Automatically summarize claude code works on notion by stop hook
