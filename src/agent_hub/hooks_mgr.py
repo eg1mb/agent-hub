@@ -129,6 +129,8 @@ def _install_entrypoints(paths: HubPaths, *, dry_run: bool = False) -> tuple[Pat
         f'"{py_exe}" -m agent_hub %*\r\n'
     )
     atomic_write_text(win_cmd, cmd_body, mode=0o755, dir_mode=0o755)
+    hub_cmd = paths.bin_dir / "hub.cmd"
+    atomic_write_text(hub_cmd, cmd_body, mode=0o755, dir_mode=0o755)
     return posix_bin, win_cmd
 
 
@@ -379,6 +381,196 @@ def _remove_skill(home_dir: Path, *, dry_run: bool) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Cross-platform CLI PATH / symlink helpers (never touch shell rc files)
+# ---------------------------------------------------------------------------
+
+
+def _path_entries(path_env: str | None = None) -> list[Path]:
+    raw = os.environ.get("PATH", "") if path_env is None else path_env
+    return [normalize_path(part) for part in raw.split(os.pathsep) if part]
+
+
+def _is_dir_on_path(target_dir: Path, path_env: str | None = None) -> bool:
+    norm_target = normalize_path(target_dir)
+    entries = _path_entries(path_env)
+    if is_windows():
+        target_str = str(norm_target).rstrip("\\/").lower()
+        return any(str(e).rstrip("\\/").lower() == target_str for e in entries)
+    return norm_target in entries
+
+
+def _resolve_symlink_target(link_path: Path) -> Path:
+    raw = link_path.readlink()
+    if raw.is_absolute():
+        return normalize_path(raw)
+    return normalize_path(link_path.parent / raw)
+
+
+def _expose_cli_posix(
+    paths: HubPaths,
+    eff_home: Path,
+    *,
+    dry_run: bool,
+    path_env: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    actions: list[str] = []
+    infos: list[str] = []
+    warnings: list[str] = []
+
+    if _is_dir_on_path(paths.bin_dir, path_env):
+        return actions, infos, warnings
+
+    local_bin = eff_home / ".local" / "bin"
+    if not _is_dir_on_path(local_bin, path_env):
+        infos.append(
+            f"CLI PATH tip: {paths.bin_dir} is not on PATH (and {local_bin} is not on PATH). "
+            f'Add to your shell profile: export PATH="{paths.bin_dir}:$PATH"'
+        )
+        return actions, infos, warnings
+
+    if not dry_run:
+        ensure_dir(local_bin, mode=0o755)
+
+    for cmd_name in ("agent-hub", "hub"):
+        target = paths.bin_dir / cmd_name
+        link_path = local_bin / cmd_name
+        if link_path.is_symlink():
+            existing = _resolve_symlink_target(link_path)
+            if existing == normalize_path(target):
+                continue
+            if is_subpath(existing, paths.bin_dir):
+                if not dry_run:
+                    link_path.unlink()
+                    link_path.symlink_to(target)
+                actions.append(f"updated symlink {link_path} -> {target}")
+            else:
+                warnings.append(
+                    f"WARNING: skipped symlink {link_path} (already points to {existing}); "
+                    f"invoke {target} directly or add {paths.bin_dir} to PATH"
+                )
+        elif link_path.exists():
+            warnings.append(
+                f"WARNING: skipped symlink {link_path} (existing non-agent-hub file); "
+                f"invoke {target} directly or add {paths.bin_dir} to PATH"
+            )
+        else:
+            if not dry_run:
+                link_path.symlink_to(target)
+            actions.append(f"linked {link_path} -> {target}")
+
+    return actions, infos, warnings
+
+
+def _remove_cli_posix(paths: HubPaths, eff_home: Path, *, dry_run: bool) -> list[str]:
+    removed: list[str] = []
+    local_bin = eff_home / ".local" / "bin"
+    for cmd_name in ("agent-hub", "hub"):
+        link_path = local_bin / cmd_name
+        if not link_path.is_symlink():
+            continue
+        existing = _resolve_symlink_target(link_path)
+        target = normalize_path(paths.bin_dir / cmd_name)
+        if existing == target or is_subpath(existing, paths.bin_dir):
+            if not dry_run:
+                link_path.unlink()
+            removed.append(f"removed symlink {link_path}")
+    return removed
+
+
+def _norm_win_path_entry(entry: str) -> str:
+    return entry.strip().strip('"').rstrip("\\/").lower()
+
+
+def _merge_windows_user_path(existing_path: str, bin_dir_str: str) -> tuple[str, bool]:
+    norm_target = _norm_win_path_entry(bin_dir_str)
+    parts = [p for p in existing_path.split(";") if p.strip()]
+    if any(_norm_win_path_entry(p) == norm_target for p in parts):
+        return existing_path, False
+    parts.append(bin_dir_str)
+    return ";".join(parts), True
+
+
+def _prune_windows_user_path(existing_path: str, bin_dir_str: str) -> tuple[str, bool]:
+    norm_target = _norm_win_path_entry(bin_dir_str)
+    parts = [p for p in existing_path.split(";") if p.strip()]
+    kept = [p for p in parts if _norm_win_path_entry(p) != norm_target]
+    if len(kept) == len(parts):
+        return existing_path, False
+    return ";".join(kept), True
+
+
+def _default_windows_env_ops() -> tuple[Any, Any, Any]:
+    import ctypes
+    import winreg  # type: ignore[import-not-found]
+
+    subkey = "Environment"
+    value_name = "Path"
+
+    def _read() -> tuple[str, int]:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+            try:
+                val, reg_type = winreg.QueryValueEx(key, value_name)
+                return (str(val) if val is not None else ""), int(reg_type)
+            except FileNotFoundError:
+                return "", int(winreg.REG_EXPAND_SZ)
+
+    def _write(new_val: str, reg_type: int) -> None:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, value_name, 0, reg_type, new_val)
+
+    def _broadcast() -> None:
+        try:
+            result = ctypes.c_ulong()
+            ctypes.windll.user32.SendMessageTimeoutW(
+                0xFFFF,
+                0x001A,
+                0,
+                "Environment",
+                0x0002,
+                5000,
+                ctypes.byref(result),
+            )
+        except (OSError, AttributeError):
+            pass
+
+    return _read, _write, _broadcast
+
+
+def _expose_cli_windows(
+    paths: HubPaths,
+    *,
+    dry_run: bool,
+    win_env_ops: Any = None,
+) -> tuple[list[str], list[str], list[str]]:
+    read_fn, write_fn, broadcast_fn = win_env_ops or _default_windows_env_ops()
+    existing_val, reg_type = read_fn()
+    new_val, changed = _merge_windows_user_path(existing_val, str(paths.bin_dir))
+    if not changed:
+        return [], [], []
+    if not dry_run:
+        write_fn(new_val, reg_type)
+        broadcast_fn()
+    return [f"added {paths.bin_dir} to Windows user PATH (open a new terminal to take effect)"], [], []
+
+
+def _remove_cli_windows(
+    paths: HubPaths,
+    *,
+    dry_run: bool,
+    win_env_ops: Any = None,
+) -> list[str]:
+    read_fn, write_fn, broadcast_fn = win_env_ops or _default_windows_env_ops()
+    existing_val, reg_type = read_fn()
+    new_val, changed = _prune_windows_user_path(existing_val, str(paths.bin_dir))
+    if not changed:
+        return []
+    if not dry_run:
+        write_fn(new_val, reg_type)
+        broadcast_fn()
+    return [f"removed {paths.bin_dir} from Windows user PATH"]
+
+
+# ---------------------------------------------------------------------------
 # Public setup / status / remove / profile / allowlist / gc APIs
 # ---------------------------------------------------------------------------
 
@@ -423,6 +615,9 @@ def setup_hub(
     profile_filter: str | None = None,
     dry_run: bool = False,
     yes: bool = False,
+    no_path: bool = False,
+    path_env: str | None = None,
+    win_env_ops: Any = None,
     home_dir: Path | None = None,
     input_fn: Any = input,
     notion_client: NotionClient | None = None,
@@ -529,6 +724,23 @@ def setup_hub(
         save_config(paths, cfg)
     actions_taken.append(f"initialized {paths.home}")
 
+    if not no_path:
+        if is_windows():
+            if home_dir is None or win_env_ops is not None:
+                p_actions, p_infos, p_warnings = _expose_cli_windows(
+                    paths, dry_run=dry_run, win_env_ops=win_env_ops
+                )
+                actions_taken.extend(p_actions)
+                infos.extend(p_infos)
+                warnings.extend(p_warnings)
+        else:
+            p_actions, p_infos, p_warnings = _expose_cli_posix(
+                paths, eff_home, dry_run=dry_run, path_env=path_env
+            )
+            actions_taken.extend(p_actions)
+            infos.extend(p_infos)
+            warnings.extend(p_warnings)
+
     # Register hooks for selected profiles
     for prof in cfg.profiles:
         if not prof.enabled:
@@ -577,6 +789,7 @@ def remove_hub(
     agent_filter: str = "all",
     profile_filter: str | None = None,
     dry_run: bool = False,
+    win_env_ops: Any = None,
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Remove ONLY agent-hub managed hooks, agy allow rule, and shared skill."""
@@ -608,6 +821,11 @@ def remove_hub(
     if agent_filter == "all" and not profile_filter:
         if _remove_skill(eff_home, dry_run=dry_run):
             removed.append("removed shared SKILL.md")
+        if is_windows():
+            if home_dir is None or win_env_ops is not None:
+                removed.extend(_remove_cli_windows(paths, dry_run=dry_run, win_env_ops=win_env_ops))
+        else:
+            removed.extend(_remove_cli_posix(paths, eff_home, dry_run=dry_run))
 
     return {"dry_run": dry_run, "removed": removed}
 

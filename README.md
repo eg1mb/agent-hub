@@ -29,6 +29,8 @@ hub handoff
 hub recent --all
 ```
 
+> `setup`은 macOS/Linux에서 `~/.local/bin`이 `$PATH`에 들어 있으면 `hub`·`agent-hub` 심볼릭 링크를 자동 생성합니다(없으면 셸 rc 파일을 건드리지 않고 `export PATH=...` 안내만 출력합니다). Windows에서는 `HKCU\Environment\Path`에 `<HUB_HOME>\bin`을 추가합니다. 이 동작을 건너뛰려면 `--no-path` 옵션을 사용하세요.
+
 ## 지원 플랫폼 상태
 
 - **macOS (arm64)**: v1 검증 대상

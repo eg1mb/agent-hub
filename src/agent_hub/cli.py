@@ -415,6 +415,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--profile", default=None)
     p_setup.add_argument("--dry-run", action="store_true")
     p_setup.add_argument("--yes", action="store_true")
+    p_setup.add_argument("--no-path", action="store_true", help="Skip ~/.local/bin symlink or Windows user PATH update")
 
     # status
     p_status = sub.add_parser("status", help="Inspect hook registration, allowlist, and turn queue status")
@@ -531,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile_filter=args.profile,
                 dry_run=args.dry_run,
                 yes=args.yes,
+                no_path=args.no_path,
             )
         except ValueError as exc:
             print(f"Setup aborted: {exc}", file=sys.stderr)
