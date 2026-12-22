@@ -315,7 +315,7 @@ class NotionClient:
         *,
         title: str,
         project: str,
-        occurred_date: str,
+        occurred_date: str | None,
         session_id: str,
         agent: str,
         schema: SchemaInfo,
@@ -324,9 +324,10 @@ class NotionClient:
         props: dict[str, Any] = {
             "작업": {"title": [_rich_text_obj(title)]},
             "프로젝트": {"select": {"name": (project or "default")[:100]}},
-            "날짜": {"date": {"start": occurred_date}},
             "세션 ID": {"rich_text": [_rich_text_obj(session_id)]},
         }
+        if occurred_date:
+            props["날짜"] = {"date": {"start": occurred_date}}
         if write_agent_property and schema.has_agent_prop:
             if schema.agent_prop_type == "select":
                 props["에이전트"] = {"select": {"name": agent}}
@@ -344,11 +345,11 @@ class NotionClient:
         schema: SchemaInfo,
         write_agent_property: bool,
     ) -> str:
-        """Create a parent Notion database row representing a session."""
+        """Create a parent Notion database row representing a session (date left empty)."""
         props = self._base_properties(
             title=title,
             project=turn.project,
-            occurred_date=turn.occurred_date,
+            occurred_date=None,
             session_id=turn.session_id,
             agent=turn.agent,
             schema=schema,

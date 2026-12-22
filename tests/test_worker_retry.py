@@ -302,15 +302,21 @@ class TestWorkerRetryAndNotion(unittest.TestCase):
         self.assertEqual(t_done.notion.status, "synced")
         self.assertTrue(t_done.notion.turn_block_id)
 
-        # Verify no duplicate bullets under day_page_id
+        # Verify no duplicate bullets under day_page_id and no redundant heading_3 on first turn
         day_children = self.state.children[t_done.notion.day_page_id]
+        headings = [b for b in day_children if b["type"] == "heading_3"]
+        self.assertEqual(len(headings), 0)
         bullets = [b for b in day_children if b["type"] == "bulleted_list_item"]
         self.assertEqual(len(bullets), 1)
         toggles = bullets[0]["bulleted_list_item"]["children"]
         self.assertEqual(len(toggles), 3)
-        # Ensure 에이전트 property was NOT sent when write_agent_property=False
+        # Ensure parent row has NO date, child row has occurred_date and clean title, and 에이전트 omitted
         parent_page = self.state.pages[t_done.notion.parent_page_id]
+        day_page = self.state.pages[t_done.notion.day_page_id]
+        self.assertNotIn("날짜", parent_page["properties"])
         self.assertNotIn("에이전트", parent_page["properties"])
+        self.assertEqual(day_page["properties"]["날짜"], {"date": {"start": "2026-12-18"}})
+        self.assertEqual(day_page["properties"]["작업"]["title"][0]["text"]["content"], "허브 구현")
 
     def test_rate_limit_429_and_fallback_recovery_patch(self) -> None:
         fpath, _ = self._make_turn("b")

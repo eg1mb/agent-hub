@@ -175,6 +175,10 @@ def _process_single_turn(
                 parent_id = str(session_entry.get("parent_id", ""))
                 if parent_id:
                     client.update_page_title(parent_id, token, turn.summary.title)
+                day_id_for_title = str(turn.notion.day_page_id or "").strip()
+                if day_id_for_title:
+                    client.update_page_title(day_id_for_title, token, turn.summary.title)
+                if parent_id or day_id_for_title:
                     session_entry["title"] = turn.summary.title
                     session_entry["updated_at"] = ref_now.isoformat(timespec="seconds")
                     update_session_entry(paths, map_key, session_entry)
@@ -200,6 +204,7 @@ def _process_single_turn(
             or entry.get("title")
             or f"[{turn.project}] {turn.occurred_date or ''}".strip()
         )
+        title_changed = False
         parent_id = str(entry.get("parent_id", "")).strip()
         if not parent_id:
             parent_id = client.create_session_parent(
@@ -219,14 +224,16 @@ def _process_single_turn(
             entry["title"] = turn.summary.title
             entry["updated_at"] = ref_now.isoformat(timespec="seconds")
             update_session_entry(paths, map_key, entry)
+            title_changed = True
 
         days = entry.get("days")
         if not isinstance(days, dict):
             days = {}
         day_key = turn.occurred_date or ref_now.strftime("%Y-%m-%d")
         day_page_id = str(days.get(day_key, "")).strip()
+        created_new_day = False
         if not day_page_id:
-            day_title = f"{day_key} ({entry.get('title') or desired_title})"
+            day_title = str(entry.get("title") or desired_title)
             day_page_id = client.create_day_child(
                 database_id=db_id,
                 token=token,
@@ -238,10 +245,15 @@ def _process_single_turn(
             )
             days[day_key] = day_page_id
             entry["days"] = days
+            entry["last_heading_date"] = day_key
             entry["updated_at"] = ref_now.isoformat(timespec="seconds")
             update_session_entry(paths, map_key, entry)
+            created_new_day = True
+        elif title_changed:
+            client.update_page_title(day_page_id, token, str(entry["title"]))
 
-        include_heading = str(entry.get("last_heading_date", "")) != day_key
+        prev_heading_date = str(entry.get("last_heading_date", ""))
+        include_heading = (not created_new_day) and bool(prev_heading_date) and prev_heading_date != day_key
         blocks = build_turn_blocks(turn, include_date_heading=include_heading, max_actions=max_actions_in_log)
         bullet_rich = (blocks[-1].get("bulleted_list_item") or {}).get("rich_text") or []
         expected_bullet_text = str((bullet_rich[0].get("text") or {}).get("content", "")) if bullet_rich else ""
