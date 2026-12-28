@@ -2,7 +2,7 @@
 
 `claude` (Claude Code), `codex` (OpenAI Codex), `agy` (Antigravity CLI) 세 에이전트가 로컬 허브(`<HUB_HOME>/data/`, 기본 `~/.agent-hub/data/`)와 Notion 데이터베이스를 통해 작업 이력・결정・핸드오프를 공유하는 Python 3.11+ 표준 라이브러리 전용 CLI입니다.
 
-> 상세 설정, Notion 데이터베이스 구성, 전체 명령어 레퍼런스는 **[`guide.md`](./guide.md)** 를 참고하세요.
+> 상세 설정, Notion 데이터베이스 구성, 전체 명령어 레퍼런스는 **[`GUIDE.md`](./GUIDE.md)** 를 참고하세요.
 
 ## 주요 특징
 
@@ -39,7 +39,7 @@ hub sync
 
 ## 문서 및 예시
 
-- [사용 가이드 (`guide.md`)](./guide.md) — Notion DB 스키마, Data Source ID 확인, 전역・레포별 설정, 전체 CLI 명령어 레퍼런스
+- [사용 가이드 (`GUIDE.md`)](./GUIDE.md) — Notion DB 스키마, Data Source ID 확인, 전역・레포별 설정, 전체 CLI 명령어 레퍼런스
 - [공유 에이전트 스킬 (`skills/agent-hub/SKILL.md`)](./skills/agent-hub/SKILL.md) — 에이전트용 읽기 전용 조회 가이드 및 프롬프트 인젝션 방어 규칙
 - [전역 설정 예시 (`examples/config.example.json`)](./examples/config.example.json) / [레포 설정 예시 (`examples/notion-logger.example.json`)](./examples/notion-logger.example.json)
 

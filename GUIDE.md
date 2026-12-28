@@ -190,7 +190,7 @@ hub allowlist add ~/workspace --mode prefix
 
 ## 5. 명령어 레퍼런스
 
-`hub`와 `agent-hub`는 동일한 명령어 진입점입니다.
+아래 명령어의 `hub` 대신 `agent-hub`를 사용해도 동일하게 동작합니다.
 
 ### 설치・진단・해제
 
