@@ -37,12 +37,27 @@ def _infer_profile_name(agent: str, cfg: Any) -> str:
         env_path = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     elif agent == "codex":
         env_path = os.environ.get("CODEX_HOME", "").strip()
-    if env_path:
-        norm = normalize_path(env_path)
+    target_path = env_path or {
+        "claude": "~/.claude",
+        "codex": "~/.codex",
+        "agy": "~/.gemini/config",
+    }.get(agent, "")
+    if target_path:
+        norm = normalize_path(target_path)
         for prof in cfg.profiles:
             if prof.agent == agent and normalize_path(prof.path) == norm:
                 return prof.name
-        return norm.name.lstrip(".") or "custom"
+        if agent == "agy":
+            return "default"
+        bare = norm.name.lstrip(".")
+        lower = bare.lower()
+        if lower == agent:
+            return "default"
+        if lower.startswith(agent):
+            rest = bare[len(agent) :].strip("-_. ")
+            if rest:
+                return rest
+        return bare or "custom"
     return "default"
 
 
@@ -83,7 +98,7 @@ def _cmd_hook(argv: list[str]) -> int:
 
         from .adapters import extract_turn
         from .config import load_config, resolve_target
-        from .models import NotionSyncState, RawTurn, SummaryBlock, TurnRecord
+        from .models import DEFAULT_SUMMARY_AGENT, NotionSyncState, RawTurn, SummaryBlock, TurnRecord
         from .platform_compat import normalize_path
         from .store import (
             get_turn_cursor,
@@ -156,7 +171,6 @@ def _cmd_hook(argv: list[str]) -> int:
             cwd=eff_cwd,
             project_root=res.project_root,
             project=res.project_name,
-            rex_block=os.environ.get("REX_BLOCK", ""),
             occurred_at=now_iso,
             occurred_date=now_dt.strftime("%Y-%m-%d"),
             occurred_time=now_dt.strftime("%H:%M"),
@@ -168,7 +182,9 @@ def _cmd_hook(argv: list[str]) -> int:
             ),
             summary=SummaryBlock(
                 status="pending" if cfg.summary.get("enabled", True) else "skipped",
-                model=str(cfg.summary.get("model", "gemini-4-hydrogen-medium")),
+                agent=str(cfg.summary.get("agent", DEFAULT_SUMMARY_AGENT) or DEFAULT_SUMMARY_AGENT),
+                model=str(cfg.summary.get("model", "") or ""),
+                effort=str(cfg.summary.get("effort", "") or ""),
             ),
             notion=NotionSyncState(status="pending"),
         )
@@ -229,29 +245,40 @@ def _cmd_hook(argv: list[str]) -> int:
 
 
 def _resolve_filter_root(args: argparse.Namespace, paths: Any) -> str | None:
-    if getattr(args, "all", False):
+    if getattr(args, "all", False) or getattr(args, "path", None) or getattr(args, "project", None):
         return None
     from .config import find_project_root_and_repo_config
 
-    cwd = getattr(args, "cwd", None) or os.getcwd()
-    proj_root, _ = find_project_root_and_repo_config(cwd, paths)
+    proj_root, _ = find_project_root_and_repo_config(os.getcwd(), paths)
     return str(proj_root)
 
 
 def _unlisted_dir_hint(args: argparse.Namespace, paths: Any) -> str:
-    if getattr(args, "all", False):
+    if getattr(args, "all", False) or getattr(args, "path", None) or getattr(args, "project", None):
         return ""
     try:
         from .config import load_config, resolve_target
 
-        cwd = getattr(args, "cwd", None) or os.getcwd()
         cfg = load_config(paths)
-        res = resolve_target(cwd, cfg, paths)
+        res = resolve_target(os.getcwd(), cfg, paths)
         if not res.allowed:
             return " (Note: this directory is not in allowlist and has no .notion-logger.json, so sessions here are not logged; run `hub allowlist add .` to include it.)"
     except Exception:
         pass
     return ""
+
+
+def _format_empty_scope(args: argparse.Namespace, root_filter: str | None) -> str:
+    if getattr(args, "all", False):
+        return "all projects"
+    parts: list[str] = []
+    if getattr(args, "path", None):
+        parts.append(f"path={args.path}")
+    if getattr(args, "project", None):
+        parts.append(f"project={args.project}")
+    if parts:
+        return ", ".join(parts)
+    return f"project_root={root_filter}"
 
 
 def _cmd_recent(args: argparse.Namespace) -> int:
@@ -263,6 +290,7 @@ def _cmd_recent(args: argparse.Namespace) -> int:
     rows = query_turns(
         paths,
         project_root=root_filter,
+        path_filter=args.path,
         all_projects=args.all,
         agent=args.agent,
         project=args.project,
@@ -287,7 +315,7 @@ def _cmd_recent(args: argparse.Namespace) -> int:
         return 0
 
     if not rows:
-        scope_msg = "all projects" if args.all else f"project_root={root_filter}"
+        scope_msg = _format_empty_scope(args, root_filter)
         hint = _unlisted_dir_hint(args, paths)
         print(f"No recorded turns found ({scope_msg}). Use `--all` to search across projects.{hint}")
         return 0
@@ -348,10 +376,10 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
     rows = query_turns(
         paths,
         project_root=root_filter,
+        path_filter=args.path,
         all_projects=args.all,
         agent=args.agent,
         project=args.project,
-        since=args.since,
         limit=args.limit,
     )
     if args.json:
@@ -375,7 +403,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         return 0
 
     if not rows:
-        scope_msg = "all projects" if args.all else f"project_root={root_filter}"
+        scope_msg = _format_empty_scope(args, root_filter)
         hint = _unlisted_dir_hint(args, paths)
         print(f"No handoff records found ({scope_msg}).{hint}")
         return 0
@@ -407,20 +435,13 @@ def _build_parser() -> argparse.ArgumentParser:
     # setup
     p_setup = sub.add_parser("setup", help="Initialize <HUB_HOME> and install agent-hub hooks")
     p_setup.add_argument("--non-interactive", action="store_true")
-    p_setup.add_argument("--database-id", default=None)
-    p_setup.add_argument("--token-path", default=None)
-    p_setup.add_argument("--allow-root", action="append", default=[])
-    p_setup.add_argument("--allow-exact", action="append", default=[])
     p_setup.add_argument("--agent", choices=["all", "claude", "codex", "agy"], default="all")
-    p_setup.add_argument("--profile", default=None)
     p_setup.add_argument("--dry-run", action="store_true")
-    p_setup.add_argument("--yes", action="store_true")
     p_setup.add_argument("--no-path", action="store_true", help="Skip ~/.local/bin symlink or Windows user PATH update")
 
     # status
     p_status = sub.add_parser("status", help="Inspect hook registration, allowlist, and turn queue status")
     p_status.add_argument("--json", action="store_true")
-    p_status.add_argument("--strict", action="store_true")
 
     # remove
     p_remove = sub.add_parser("remove", help="Remove only agent-hub hooks and rules")
@@ -431,14 +452,16 @@ def _build_parser() -> argparse.ArgumentParser:
     # profile
     p_prof = sub.add_parser("profile", help="Manage Claude/Codex/agy profiles")
     p_prof_sub = p_prof.add_subparsers(dest="profile_cmd", required=True)
-    p_prof_add = p_prof_sub.add_parser("add")
-    p_prof_add.add_argument("agent", choices=["claude", "codex", "agy"])
-    p_prof_add.add_argument("path")
+    p_prof_add = p_prof_sub.add_parser(
+        "add",
+        help="Add a profile and install its hook (omit args for interactive scan)",
+    )
+    p_prof_add.add_argument("agent", choices=["claude", "codex", "agy"], nargs="?", default=None)
+    p_prof_add.add_argument("path", nargs="?", default=None)
     p_prof_add.add_argument("--name", default=None)
     p_prof_rm = p_prof_sub.add_parser("remove")
     p_prof_rm.add_argument("agent", choices=["claude", "codex", "agy"])
     p_prof_rm.add_argument("name_or_path")
-    p_prof_rm.add_argument("--remove-hook", action="store_true")
     p_prof_sub.add_parser("list")
     p_prof_sub.add_parser("scan")
 
@@ -458,7 +481,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--limit", type=int, default=10)
     p_rec.add_argument("--agent", default=None)
     p_rec.add_argument("--project", default=None)
-    p_rec.add_argument("--cwd", default=None)
+    p_rec.add_argument("--path", default=None, help="Match recorded turns under this path (no disk traversal)")
     p_rec.add_argument("--json", action="store_true")
 
     p_show = sub.add_parser("show", help="Show full details of a turn by key prefix")
@@ -469,20 +492,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hand = sub.add_parser("handoff", help="Show recent handoffs and decisions (default: current project_root)")
     p_hand.add_argument("--all", action="store_true")
     p_hand.add_argument("--project", default=None)
-    p_hand.add_argument("--cwd", default=None)
+    p_hand.add_argument("--path", default=None, help="Match recorded turns under this path (no disk traversal)")
     p_hand.add_argument("--agent", default=None)
-    p_hand.add_argument("--since", default=None)
     p_hand.add_argument("--limit", type=int, default=5)
     p_hand.add_argument("--json", action="store_true")
 
     # worker / sync / gc
-    p_wrk = sub.add_parser("worker", help="Run background queue worker")
-    p_wrk.add_argument("--once", action="store_true")
+    sub.add_parser("worker", help="Run detached async turn processor (invoked by Stop hooks)")
 
-    p_sync = sub.add_parser("sync", help="Manually sync pending/retry/failed turns")
-    p_sync.add_argument("--retry-failed", action="store_true")
-    p_sync.add_argument("--re-resolve", action="store_true")
-    p_sync.add_argument("--limit", type=int, default=None)
+    p_sync = sub.add_parser("sync", help="Retry pending and failed turns (excluding local_only)")
     p_sync.add_argument("--dry-run", action="store_true")
 
     p_gc = sub.add_parser("gc", help="Garbage-collect completed old turn files")
@@ -524,14 +542,8 @@ def main(argv: list[str] | None = None) -> int:
             res = setup_hub(
                 paths,
                 non_interactive=args.non_interactive,
-                database_id=args.database_id,
-                token_path=args.token_path,
-                allow_roots=args.allow_root,
-                allow_exacts=args.allow_exact,
                 agent_filter=args.agent,
-                profile_filter=args.profile,
                 dry_run=args.dry_run,
-                yes=args.yes,
                 no_path=args.no_path,
             )
         except ValueError as exc:
@@ -553,28 +565,40 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(st, ensure_ascii=False, indent=2) + "\n")
         else:
             print(f"HUB_HOME: {st['hub_home']} (exists={st['home_exists']}, rw={st['data_readable'] and st['data_writable']})")
-            print(f"Default Notion config: {st['default_notion_config']} [{st['default_db_status']}]")
+            ds_hint = f" data_source_id={st['default_data_source_id']}" if st["default_data_source_id"] else ""
+            print(f"Default Notion ({st['default_notion_config']}): [{st['default_db_status']}]{ds_hint}")
+            sc = st.get("summary") or {}
+            if sc:
+                s_parts = [f"enabled={sc.get('enabled')}", f"agent={sc.get('agent')}"]
+                if sc.get("model"):
+                    s_parts.append(f"model={sc['model']}")
+                if sc.get("effort"):
+                    s_parts.append(f"effort={sc['effort']}")
+                s_parts.append(f"timeout={sc.get('timeout_sec')}s")
+                print(f"Summary: {' '.join(s_parts)}")
             if st["default_db_allowlist"]:
                 print(f"Allowlist entries ({len(st['default_db_allowlist'])}): {st['default_db_allowlist']}")
             else:
                 print("Allowlist: (none — logging .notion-logger.json repos only)")
             for p in st["profiles"]:
-                extra = f" trust={p['trust_state']}" if "trust_state" in p else ""
+                reg_val = "unknown" if p["registered"] is None else p["registered"]
+                extra = ""
                 if "read_allow_rule" in p:
-                    extra += f" agy_read_allow={p['read_allow_rule']}"
+                    ra_val = "unknown" if p["read_allow_rule"] is None else p["read_allow_rule"]
+                    extra = f" agy_read_allow={ra_val}"
                 print(
-                    f"  - {p['agent']}:{p['name']} ({p['path']}) registered={p['registered']}{extra} last_seen={p['last_seen_at'] or 'never'}"
+                    f"  - {p['agent']}:{p['name']} ({p['path']}) registered={reg_val}{extra} last_seen={p['last_seen_at'] or 'never'}"
                 )
             t = st["turns"]
             print(
-                f"Turns: total={t['total']} pending={t['pending']} retry_wait={t['retry_wait']} "
+                f"Turns: total={t['total']} pending={t['pending']} "
                 f"failed={t['failed']} synced={t['synced']} local_only={t['local_only']}"
             )
-            if st["next_retry_at"]:
-                print(f"Next retry at: {st['next_retry_at']} (run `hub sync` to retry now)")
+            if t["failed"] > 0 or t["pending"] > 0:
+                print("Run `hub sync` to retry pending/failed turns.")
             for w in st["warnings"]:
                 print(f"WARNING: {w}", file=sys.stderr)
-        return 3 if (args.strict and st["has_strict_error"]) else 0
+        return 0
 
     if args.command == "remove":
         from .hooks_mgr import remove_hub
@@ -592,17 +616,49 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "profile":
         from .config import load_config
-        from .hooks_mgr import add_profile, remove_hub, remove_profile, scan_profile_candidates
+        from .hooks_mgr import add_profile, add_profile_interactive, remove_profile, scan_profile_candidates
 
         if args.profile_cmd == "add":
-            p = add_profile(paths, args.agent, args.path, name=args.name)
-            print(f"Added profile: {p.agent}:{p.name} -> {p.path}")
+            from .platform_compat import is_windows
+
+            try:
+                if args.agent is None and args.path is None:
+                    if args.name is not None:
+                        raise ValueError("--name requires both <agent> and <path>")
+                    if not sys.stdin.isatty():
+                        raise ValueError(
+                            "interactive mode requires a TTY; pass `<agent> <path>` "
+                            "(e.g. `hub profile add claude ~/.claude-personal`)"
+                        )
+                    p = add_profile_interactive(paths)
+                    if p is None:
+                        print("Cancelled.")
+                        return 0
+                elif args.agent is not None and args.path is None:
+                    raise ValueError(
+                        "missing <path>: usage `hub profile add <agent> <path> [--name <alias>]` "
+                        "(or omit both for interactive scan)"
+                    )
+                else:
+                    p = add_profile(paths, args.agent, args.path, name=args.name)
+            except ValueError as exc:
+                print(f"Profile add aborted: {exc}", file=sys.stderr)
+                return 2
+            print(f"Added profile and installed hook: {p.agent}:{p.name} -> {p.path}")
+            bin_entry = paths.bin_dir / ("agent-hub.cmd" if is_windows() else "agent-hub")
+            if not bin_entry.exists():
+                print(
+                    f"WARNING: {bin_entry} not found; run `hub setup` first so installed hooks can execute.",
+                    file=sys.stderr,
+                )
             return 0
         if args.profile_cmd == "remove":
-            if args.remove_hook:
-                remove_hub(paths, agent_filter=args.agent, profile_filter=args.name_or_path)
-            ok = remove_profile(paths, args.agent, args.name_or_path)
-            print("Removed profile." if ok else "Profile not found.")
+            try:
+                ok = remove_profile(paths, args.agent, args.name_or_path)
+            except ValueError as exc:
+                print(f"Profile remove aborted: {exc}", file=sys.stderr)
+                return 2
+            print("Removed profile and hook." if ok else "Profile not found.")
             return 0 if ok else 1
         if args.profile_cmd == "list":
             cfg = load_config(paths)
@@ -644,13 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync":
         from .worker import sync_turns
 
-        res = sync_turns(
-            paths,
-            retry_failed=args.retry_failed,
-            re_resolve=args.re_resolve,
-            limit=args.limit,
-            dry_run=args.dry_run,
-        )
+        res = sync_turns(paths, dry_run=args.dry_run)
         print(json.dumps(res, ensure_ascii=False))
         return 0
 

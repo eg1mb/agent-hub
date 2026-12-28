@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .models import TurnRecord
 from .paths import HubPaths
-from .platform_compat import atomic_write_json, ensure_dir, file_lock, normalize_path
+from .platform_compat import atomic_write_json, ensure_dir, file_lock, is_subpath, normalize_path
 
 _MAX_DEDUP_KEYS = 5000
 _MAX_TURN_CURSORS = 2000
@@ -92,52 +92,19 @@ def iter_turn_files(paths: HubPaths, *, reverse: bool = True) -> list[Path]:
     return files
 
 
-def parse_since_duration(raw: str | None, *, now: datetime | None = None) -> datetime | None:
-    """Parse duration string like '24h', '7d', '30m' or ISO timestamp."""
-    if not raw:
-        return None
-    text = raw.strip().lower()
-    ref = now or datetime.now().astimezone()
-    if text.endswith("h") and text[:-1].isdigit():
-        return ref - timedelta(hours=int(text[:-1]))
-    if text.endswith("d") and text[:-1].isdigit():
-        return ref - timedelta(days=int(text[:-1]))
-    if text.endswith("m") and text[:-1].isdigit():
-        return ref - timedelta(minutes=int(text[:-1]))
-    try:
-        dt = datetime.fromisoformat(raw.strip())
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=ref.tzinfo)
-        return dt
-    except ValueError:
-        return None
-
-
-def _parse_iso_dt(raw: str) -> datetime | None:
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None:
-            dt = dt.astimezone()
-        return dt
-    except ValueError:
-        return None
-
-
 def query_turns(
     paths: HubPaths,
     *,
     project_root: str | None = None,
+    path_filter: str | None = None,
     all_projects: bool = False,
     agent: str | None = None,
     project: str | None = None,
-    since: str | None = None,
     limit: int | None = 10,
 ) -> list[tuple[Path, TurnRecord]]:
     """Pure read-only scan of turn records matching filters (newest first)."""
     norm_root = str(normalize_path(project_root)) if (project_root and not all_projects) else None
-    since_dt = parse_since_duration(since)
+    norm_path = normalize_path(path_filter) if (path_filter and not all_projects) else None
 
     matched: list[tuple[Path, TurnRecord]] = []
     for file_path in iter_turn_files(paths, reverse=True):
@@ -148,14 +115,17 @@ def query_turns(
             turn_root = str(normalize_path(turn.project_root or turn.cwd)) if (turn.project_root or turn.cwd) else ""
             if turn_root != norm_root:
                 continue
+        if norm_path is not None:
+            turn_root_p = normalize_path(turn.project_root) if turn.project_root else None
+            turn_cwd_p = normalize_path(turn.cwd) if turn.cwd else None
+            matches_root = turn_root_p is not None and is_subpath(turn_root_p, norm_path)
+            matches_cwd = turn_cwd_p is not None and is_subpath(turn_cwd_p, norm_path)
+            if not (matches_root or matches_cwd):
+                continue
         if agent and turn.agent != agent:
             continue
         if project and turn.project != project:
             continue
-        if since_dt is not None:
-            t_dt = _parse_iso_dt(turn.occurred_at)
-            if t_dt is not None and t_dt < since_dt:
-                continue
         matched.append((file_path, turn))
         if limit is not None and len(matched) >= limit:
             break
@@ -386,23 +356,38 @@ def _schema_cache_lock_path(paths: HubPaths) -> Path:
     return paths.state_dir / "db_schema_cache.lock"
 
 
-def get_cached_db_schema(paths: HubPaths, database_id: str) -> dict[str, Any] | None:
-    """Read cached Notion DB schema entry."""
-    data = _read_json_dict(paths.db_schema_cache_file, {"schema_version": 1, "databases": {}})
-    dbs = data.get("databases")
-    if isinstance(dbs, dict) and isinstance(dbs.get(database_id), dict):
-        return dict(dbs[database_id])
+def get_cached_data_source_schema(paths: HubPaths, data_source_id: str) -> dict[str, Any] | None:
+    """Read cached Notion data source schema entry (schema_version=2)."""
+    data = _read_json_dict(paths.db_schema_cache_file, {"schema_version": 2, "data_sources": {}})
+    if data.get("schema_version") != 2:
+        return None
+    sources = data.get("data_sources")
+    if isinstance(sources, dict) and isinstance(sources.get(data_source_id), dict):
+        return dict(sources[data_source_id])
     return None
 
 
-def set_cached_db_schema(paths: HubPaths, database_id: str, schema_info: dict[str, Any]) -> None:
-    """Save Notion DB schema entry atomically under lock."""
+def set_cached_data_source_schema(paths: HubPaths, data_source_id: str, schema_info: dict[str, Any]) -> None:
+    """Save Notion data source schema entry atomically under lock."""
     with file_lock(_schema_cache_lock_path(paths), blocking=True):
-        data = _read_json_dict(paths.db_schema_cache_file, {"schema_version": 1, "databases": {}})
-        dbs = data.get("databases")
-        if not isinstance(dbs, dict):
-            dbs = {}
-        dbs[database_id] = schema_info
-        data["schema_version"] = 1
-        data["databases"] = dbs
-        atomic_write_json(paths.db_schema_cache_file, data, mode=0o600, dir_mode=0o700)
+        data = _read_json_dict(paths.db_schema_cache_file, {"schema_version": 2, "data_sources": {}})
+        sources = data.get("data_sources") if data.get("schema_version") == 2 else {}
+        if not isinstance(sources, dict):
+            sources = {}
+        sources[data_source_id] = schema_info
+        out = {"schema_version": 2, "data_sources": sources}
+        atomic_write_json(paths.db_schema_cache_file, out, mode=0o600, dir_mode=0o700)
+
+
+def invalidate_cached_data_source_schema(paths: HubPaths, data_source_id: str) -> None:
+    """Remove a single cached Notion data source schema entry atomically."""
+    with file_lock(_schema_cache_lock_path(paths), blocking=True):
+        data = _read_json_dict(paths.db_schema_cache_file, {"schema_version": 2, "data_sources": {}})
+        if data.get("schema_version") != 2:
+            return
+        sources = data.get("data_sources")
+        if not isinstance(sources, dict) or data_source_id not in sources:
+            return
+        sources.pop(data_source_id, None)
+        out = {"schema_version": 2, "data_sources": sources}
+        atomic_write_json(paths.db_schema_cache_file, out, mode=0o600, dir_mode=0o700)

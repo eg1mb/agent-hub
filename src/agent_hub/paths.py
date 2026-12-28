@@ -7,24 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-def resolve_hub_path(raw_path: str | Path, hub_home: Path) -> Path:
-    """Resolve user-configured paths (~ expansion or relative to <HUB_HOME>)."""
-    text = str(raw_path).strip()
-    if text.startswith("~"):
-        return Path(os.path.expanduser(text))
-    candidate = Path(text)
-    if candidate.is_absolute():
-        return candidate
-    return hub_home / candidate
-
-
 @dataclass(frozen=True)
 class HubPaths:
     """Resolved runtime layout under <HUB_HOME> (default ~/.agent-hub)."""
 
     home: Path
     config_file: Path
-    default_notion_file: Path
     bin_dir: Path
     lib_dir: Path
     data_dir: Path
@@ -54,7 +42,6 @@ class HubPaths:
         return cls(
             home=base,
             config_file=base / "config.json",
-            default_notion_file=base / ".notion-logger.json",
             bin_dir=base / "bin",
             lib_dir=base / "lib",
             data_dir=data_dir,

@@ -6,8 +6,10 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
-DEFAULT_RETRY_BACKOFF_SEC = [30, 120, 600, 1800, 7200]
-DEFAULT_SUMMARY_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_SUMMARY_AGENT = "agy"
+SUPPORTED_SUMMARY_AGENTS = ("agy", "claude", "codex")
+DEFAULT_SUMMARY_TIMEOUT_SEC = 90
+DEFAULT_MAX_ACTIONS_IN_LOG = 50
 
 
 @dataclass
@@ -49,12 +51,11 @@ class HubConfig:
     """Global <HUB_HOME>/config.json model."""
 
     schema_version: int = 1
-    default_notion_config: str = ".notion-logger.json"
     default_db_allowlist: list[AllowlistEntry] = field(default_factory=list)
     notion: dict[str, Any] = field(
         default_factory=lambda: {
+            "data_source_id": "",
             "token_path": "~/keyfiles/notion_token.txt",
-            "api_version": "2022-06-28",
             "timeout_sec": 30,
             "write_agent_property": False,
         }
@@ -62,28 +63,14 @@ class HubConfig:
     summary: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": True,
-            "model": DEFAULT_SUMMARY_MODEL,
-            "print_timeout": "60s",
-            "worker_timeout_sec": 90,
-            "max_prompt_chars": 3000,
-            "max_response_head_chars": 2000,
-            "max_response_tail_chars": 2000,
-            "max_actions_in_prompt": 30,
-            "max_retries": 5,
-            "retry_backoff_sec": list(DEFAULT_RETRY_BACKOFF_SEC),
-            "isolate_cwd": True,
-            "disable_tools": True,
+            "agent": DEFAULT_SUMMARY_AGENT,
+            "model": "",
+            "effort": "",
+            "timeout_sec": DEFAULT_SUMMARY_TIMEOUT_SEC,
         }
     )
     subagent_policy: str = "skip"
     non_interactive_policy: str = "skip"
-    worker: dict[str, Any] = field(
-        default_factory=lambda: {
-            "max_retries": 5,
-            "retry_backoff_sec": list(DEFAULT_RETRY_BACKOFF_SEC),
-            "max_actions_in_log": 50,
-        }
-    )
     profiles: list[ProfileEntry] = field(default_factory=list)
 
     @classmethod
@@ -105,12 +92,24 @@ class HubConfig:
         notion = dict(base.notion)
         if isinstance(raw.get("notion"), dict):
             notion.update(raw["notion"])
-        summary = dict(base.summary)
-        if isinstance(raw.get("summary"), dict):
-            summary.update(raw["summary"])
-        worker = dict(base.worker)
-        if isinstance(raw.get("worker"), dict):
-            worker.update(raw["worker"])
+        # Notion-Version is a protocol contract managed in code, not user config
+        notion.pop("api_version", None)
+        raw_sum = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+        raw_timeout = raw_sum.get("timeout_sec")
+        if raw_timeout is None and "worker_timeout_sec" in raw_sum:
+            raw_timeout = raw_sum.get("worker_timeout_sec")
+        try:
+            timeout_val = max(10, int(raw_timeout)) if raw_timeout is not None else DEFAULT_SUMMARY_TIMEOUT_SEC
+        except (TypeError, ValueError):
+            timeout_val = DEFAULT_SUMMARY_TIMEOUT_SEC
+
+        summary = {
+            "enabled": bool(raw_sum.get("enabled", base.summary["enabled"])),
+            "agent": str(raw_sum.get("agent", base.summary["agent"]) or DEFAULT_SUMMARY_AGENT).strip().lower(),
+            "model": str(raw_sum.get("model", base.summary["model"]) or "").strip(),
+            "effort": str(raw_sum.get("effort", base.summary["effort"]) or "").strip().lower(),
+            "timeout_sec": timeout_val,
+        }
 
         allowlist_raw = raw.get("default_db_allowlist")
         allowlist: list[AllowlistEntry] = []
@@ -133,13 +132,11 @@ class HubConfig:
 
         return cls(
             schema_version=int(raw.get("schema_version", base.schema_version)),
-            default_notion_config=str(raw.get("default_notion_config", base.default_notion_config)),
             default_db_allowlist=allowlist,
             notion=notion,
             summary=summary,
             subagent_policy=str(raw.get("subagent_policy", base.subagent_policy)),
             non_interactive_policy=str(raw.get("non_interactive_policy", base.non_interactive_policy)),
-            worker=worker,
             profiles=profiles,
         )
 
@@ -147,13 +144,11 @@ class HubConfig:
         """Serialize to JSON-compatible dict."""
         return {
             "schema_version": self.schema_version,
-            "default_notion_config": self.default_notion_config,
             "default_db_allowlist": [asdict(entry) for entry in self.default_db_allowlist],
             "notion": dict(self.notion),
             "summary": dict(self.summary),
             "subagent_policy": self.subagent_policy,
             "non_interactive_policy": self.non_interactive_policy,
-            "worker": dict(self.worker),
             "profiles": [asdict(p) for p in self.profiles],
         }
 
@@ -164,7 +159,7 @@ class NotionTarget:
 
     source: str  # "repo" | "default" | "none" | "error"
     config_path: str = ""
-    database_id: str = ""
+    data_source_id: str = ""
     token_path: str = ""
     error: str = ""
 
@@ -173,7 +168,7 @@ class NotionTarget:
         return cls(
             source=str(raw.get("source", "none")),
             config_path=str(raw.get("config_path", "")),
-            database_id=str(raw.get("database_id", "")),
+            data_source_id=str(raw.get("data_source_id", "")),
             token_path=str(raw.get("token_path", "")),
             error=str(raw.get("error", "")),
         )
@@ -201,15 +196,15 @@ class RawTurn:
 class SummaryBlock:
     """Async summarization state and structured output."""
 
-    status: str = "pending"  # "pending" | "done" | "retry_wait" | "failed" | "skipped"
-    model: str = DEFAULT_SUMMARY_MODEL
+    status: str = "pending"  # "pending" | "done" | "failed" | "skipped"
+    agent: str = ""
+    model: str = ""
+    effort: str = ""
     title: str = ""
     turn: str = ""
     decisions: list[str] = field(default_factory=list)
     handoff: str = ""
     agy_conversation_id: str = ""
-    retry_count: int = 0
-    next_retry_at: str = ""
     error: str = ""
 
     @classmethod
@@ -217,14 +212,14 @@ class SummaryBlock:
         decisions = raw.get("decisions")
         return cls(
             status=str(raw.get("status", "pending")),
-            model=str(raw.get("model", DEFAULT_SUMMARY_MODEL)),
+            agent=str(raw.get("agent", "") or ""),
+            model=str(raw.get("model", "") or ""),
+            effort=str(raw.get("effort", "") or ""),
             title=str(raw.get("title", "")),
             turn=str(raw.get("turn", "")),
             decisions=[str(d) for d in decisions] if isinstance(decisions, list) else [],
             handoff=str(raw.get("handoff", "")),
             agy_conversation_id=str(raw.get("agy_conversation_id", "")),
-            retry_count=int(raw.get("retry_count", 0)),
-            next_retry_at=str(raw.get("next_retry_at", "")),
             error=str(raw.get("error", "")),
         )
 
@@ -233,12 +228,10 @@ class SummaryBlock:
 class NotionSyncState:
     """Async Notion upload status."""
 
-    status: str = "pending"  # "pending" | "synced" | "retry_wait" | "failed" | "local_only"
+    status: str = "pending"  # "pending" | "synced" | "failed" | "local_only"
     parent_page_id: str = ""
     day_page_id: str = ""
     turn_block_id: str = ""
-    retry_count: int = 0
-    next_retry_at: str = ""
     last_error: str = ""
     synced_at: str = ""
 
@@ -249,8 +242,6 @@ class NotionSyncState:
             parent_page_id=str(raw.get("parent_page_id", "")),
             day_page_id=str(raw.get("day_page_id", "")),
             turn_block_id=str(raw.get("turn_block_id", "")),
-            retry_count=int(raw.get("retry_count", 0)),
-            next_retry_at=str(raw.get("next_retry_at", "")),
             last_error=str(raw.get("last_error", "")),
             synced_at=str(raw.get("synced_at", "")),
         )
@@ -272,7 +263,6 @@ class TurnRecord:
     cwd: str
     project_root: str
     project: str
-    rex_block: str
     occurred_at: str
     occurred_date: str
     occurred_time: str
@@ -308,7 +298,6 @@ class TurnRecord:
             cwd=str(raw.get("cwd", "")),
             project_root=str(raw.get("project_root", "")),
             project=str(raw.get("project", "")),
-            rex_block=str(raw.get("rex_block", "")),
             occurred_at=str(raw.get("occurred_at", "")),
             occurred_date=str(raw.get("occurred_date", "")),
             occurred_time=str(raw.get("occurred_time", "")),

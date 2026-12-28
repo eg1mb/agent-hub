@@ -5,16 +5,23 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .config import load_config, parse_database_id_or_url, parse_notion_logger_file, save_config
-from .models import AllowlistEntry, HubConfig, ProfileEntry
+from .config import load_config, save_config, validate_data_source_id
+from .models import (
+    DEFAULT_SUMMARY_AGENT,
+    SUPPORTED_SUMMARY_AGENTS,
+    AllowlistEntry,
+    HubConfig,
+    ProfileEntry,
+)
 from .notion_client import NotionClient, NotionError, read_token
-from .paths import HubPaths, resolve_hub_path
+from .paths import HubPaths
 from .platform_compat import (
     atomic_write_json,
     atomic_write_text,
@@ -584,8 +591,64 @@ def _target_file_for_profile(profile: ProfileEntry) -> Path:
     raise ValueError(f"unsupported agent: {profile.agent}")
 
 
+def _resolve_profile_dir(raw_path: str, eff_home: Path, home_dir: Path | None) -> Path:
+    if home_dir is not None and raw_path.startswith("~/"):
+        return eff_home / raw_path[2:]
+    return Path(os.path.expanduser(raw_path))
+
+
+def default_profile_alias(agent: str, raw_path: str, *, home_dir: Path | None = None) -> str:
+    """Compute deterministic default profile alias shared by scan, setup, add, and hook runtime."""
+    eff_home = home_dir or Path.home()
+    resolved = _resolve_profile_dir(raw_path, eff_home, home_dir)
+    if agent == "agy":
+        return "default"
+    bare = resolved.name.lstrip(".")
+    lower = bare.lower()
+    if lower == agent:
+        return "default"
+    if lower.startswith(agent):
+        rest = bare[len(agent) :].strip("-_. ")
+        if rest:
+            return rest
+    return bare or agent
+
+
+def _agy_is_present(eff_home: Path) -> bool:
+    """Return True if Antigravity CLI directories exist (config/ may not exist before first hook)."""
+    return (eff_home / ".gemini" / "config").is_dir() or (eff_home / ".gemini" / "antigravity-cli").is_dir()
+
+
+def validate_profile_path(agent: str, raw_path: str, *, home_dir: Path | None = None) -> Path:
+    """Validate agent-specific directory naming convention and verify directory exists."""
+    if agent not in ("claude", "codex", "agy"):
+        raise ValueError(f"unsupported agent: {agent}")
+    eff_home = home_dir or Path.home()
+    resolved = _resolve_profile_dir(raw_path, eff_home, home_dir)
+    if agent == "agy":
+        expected = normalize_path(eff_home / ".gemini" / "config")
+        if normalize_path(resolved) != expected:
+            raise ValueError(
+                f"invalid agy profile path {raw_path!r}: "
+                f"agy only supports the global directory ~/.gemini/config"
+            )
+        if not _agy_is_present(eff_home):
+            raise ValueError(f"profile directory does not exist: {resolved}")
+        return resolved
+    bare_lower = resolved.name.lstrip(".").lower()
+    if not bare_lower.startswith(agent):
+        example = "~/.claude, ~/.claude-personal" if agent == "claude" else "~/.codex, ~/.codex-work"
+        raise ValueError(
+            f"invalid {agent} profile directory name {resolved.name!r}: "
+            f"directory name must start with '.{agent}' or '{agent}' (e.g. {example})"
+        )
+    if not resolved.is_dir():
+        raise ValueError(f"profile directory does not exist: {resolved}")
+    return resolved
+
+
 def scan_profile_candidates(home_dir: Path | None = None) -> list[dict[str, str]]:
-    """Scan ~/.claude* and ~/.codex* candidate directories (report only; never auto-add)."""
+    """Scan ~/.claude*, ~/.codex*, and ~/.gemini/config candidate directories (read-only; never auto-add)."""
     base = home_dir or Path.home()
     candidates: list[dict[str, str]] = []
     if not base.is_dir():
@@ -594,12 +657,15 @@ def scan_profile_candidates(home_dir: Path | None = None) -> list[dict[str, str]
         if not entry.is_dir():
             continue
         name = entry.name
-        if name == ".claude" or name.startswith(".claude-"):
-            alias = "default" if name == ".claude" else name[len(".claude-") :]
+        lower = name.lower()
+        if lower.startswith(".claude"):
+            alias = default_profile_alias("claude", str(entry), home_dir=home_dir)
             candidates.append({"agent": "claude", "name": alias, "path": str(entry)})
-        elif name == ".codex" or name.startswith(".codex-"):
-            alias = "default" if name == ".codex" else name[len(".codex-") :]
+        elif lower.startswith(".codex"):
+            alias = default_profile_alias("codex", str(entry), home_dir=home_dir)
             candidates.append({"agent": "codex", "name": alias, "path": str(entry)})
+    if _agy_is_present(base):
+        candidates.append({"agent": "agy", "name": "default", "path": str(base / ".gemini" / "config")})
     return candidates
 
 
@@ -607,14 +673,8 @@ def setup_hub(
     paths: HubPaths,
     *,
     non_interactive: bool = False,
-    database_id: str | None = None,
-    token_path: str | None = None,
-    allow_roots: list[str] | None = None,
-    allow_exacts: list[str] | None = None,
     agent_filter: str = "all",
-    profile_filter: str | None = None,
     dry_run: bool = False,
-    yes: bool = False,
     no_path: bool = False,
     path_env: str | None = None,
     win_env_ops: Any = None,
@@ -628,51 +688,36 @@ def setup_hub(
     infos: list[str] = []
     actions_taken: list[str] = []
 
+    config_existed = paths.config_file.is_file()
     cfg = load_config(paths)
-    if token_path:
-        cfg.notion["token_path"] = token_path
-
-    for p in allow_roots or []:
-        if not any(e.path == p and e.mode == "prefix" for e in cfg.default_db_allowlist):
-            cfg.default_db_allowlist.append(AllowlistEntry(path=p, mode="prefix"))
-    for p in allow_exacts or []:
-        if not any(e.path == p and e.mode == "exact" for e in cfg.default_db_allowlist):
-            cfg.default_db_allowlist.append(AllowlistEntry(path=p, mode="exact"))
-
-    # Resolve/optionally prompt for default database ID & token
-    default_notion_path = resolve_hub_path(cfg.default_notion_config, paths.home)
-    if database_id:
-        norm_db = parse_database_id_or_url(database_id)
-        if not dry_run:
-            ensure_dir(paths.home, mode=0o700)
-            atomic_write_json(
-                default_notion_path,
-                {
-                    "database_id": norm_db,
-                    "token_path": cfg.notion.get("token_path", "~/keyfiles/notion_token.txt"),
-                    "enabled": True,
-                },
-                mode=0o600,
-                dir_mode=0o700,
-            )
-        actions_taken.append(f"configured {default_notion_path}")
-    elif not non_interactive and not default_notion_path.exists() and sys.stdin.isatty():
-        entered = input_fn("Default Notion Database ID or URL (leave empty to configure later): ").strip()
-        if entered:
-            norm_db = parse_database_id_or_url(entered)
-            if not dry_run:
-                ensure_dir(paths.home, mode=0o700)
-                atomic_write_json(
-                    default_notion_path,
-                    {
-                        "database_id": norm_db,
-                        "token_path": cfg.notion.get("token_path", "~/keyfiles/notion_token.txt"),
-                        "enabled": True,
-                    },
-                    mode=0o600,
-                    dir_mode=0o700,
+    if not config_existed:
+        # First-time setup: if --agent is specified, register only that agent;
+        # otherwise register only default profiles whose directories actually exist on disk.
+        if agent_filter != "all":
+            cfg.profiles = [prof for prof in cfg.profiles if prof.agent == agent_filter]
+        else:
+            cfg.profiles = [
+                prof
+                for prof in cfg.profiles
+                if (
+                    _agy_is_present(eff_home)
+                    if prof.agent == "agy"
+                    else _resolve_profile_dir(prof.path, eff_home, home_dir).is_dir()
                 )
-            actions_taken.append(f"configured {default_notion_path}")
+            ]
+
+    # Optionally prompt for default data source ID on first interactive run
+    raw_default_ds = str(cfg.notion.get("data_source_id", "") or "").strip()
+    if not non_interactive and not raw_default_ds and sys.stdin.isatty():
+        entered = input_fn(
+            "Default Notion Data Source ID (Notion DB: Settings -> Manage data sources -> ... -> Copy data source ID; "
+            "leave empty to configure later): "
+        ).strip()
+        if entered:
+            validate_data_source_id(entered)
+            cfg.notion["data_source_id"] = entered
+            raw_default_ds = entered
+            actions_taken.append(f"configured default notion.data_source_id in {paths.config_file}")
 
     # Empty default_db_allowlist is valid when only logging repos with .notion-logger.json
     if not cfg.default_db_allowlist:
@@ -690,25 +735,32 @@ def setup_hub(
                 "(optional: run `hub allowlist add <path>` later)."
             )
 
-    # Read-only DB & token validation if default config exists
-    if default_notion_path.is_file() and notion_client is not None:
+    # Read-only Data Source & token validation if default data_source_id is configured
+    if raw_default_ds and notion_client is not None:
         try:
-            parsed_def = parse_notion_logger_file(default_notion_path, require_database_id=False)
-            eff_tok_path = parsed_def.token_path or str(cfg.notion.get("token_path", ""))
+            norm_ds = validate_data_source_id(raw_default_ds)
+            eff_tok_path = str(cfg.notion.get("token_path", ""))
             tok = read_token(eff_tok_path)
-            if parsed_def.database_id:
-                notion_client.inspect_database(parsed_def.database_id, tok, paths=paths)
-                actions_taken.append("verified default Notion DB schema (read-only)")
+            notion_client.inspect_data_source(norm_ds, tok, paths=paths)
+            actions_taken.append("verified default Notion data source schema (read-only)")
         except Exception as exc:
-            warnings.append(f"WARNING: Notion DB/token verification failed: {exc}")
+            warnings.append(f"WARNING: Notion data source/token verification failed: {exc}")
 
-    # Discover extra ~/.claude-* / ~/.codex-* candidates not yet in cfg.profiles
-    known_paths = {normalize_path(p.path) for p in cfg.profiles}
+    # Discover unregistered profile candidates not yet in cfg.profiles
+    known_paths = {
+        normalize_path(_resolve_profile_dir(p.path, eff_home, home_dir))
+        for p in cfg.profiles
+    }
     candidates = [
-        cand for cand in scan_profile_candidates(eff_home) if normalize_path(cand["path"]) not in known_paths
+        cand
+        for cand in scan_profile_candidates(eff_home)
+        if normalize_path(cand["path"]) not in known_paths
+        and (agent_filter == "all" or cand["agent"] == agent_filter)
     ]
-    if candidates and not non_interactive and not yes and sys.stdin.isatty():
+    if candidates and not non_interactive and sys.stdin.isatty():
         for cand in candidates:
+            if any(p.agent == cand["agent"] and p.name == cand["name"] for p in cfg.profiles):
+                continue
             ans = input_fn(f"Discovered profile {cand['agent']} ({cand['path']}). Register? [y/N]: ").strip().lower()
             if ans in ("y", "yes"):
                 cfg.profiles.append(ProfileEntry(agent=cand["agent"], name=cand["name"], path=cand["path"]))
@@ -746,8 +798,6 @@ def setup_hub(
         if not prof.enabled:
             continue
         if agent_filter != "all" and prof.agent != agent_filter:
-            continue
-        if profile_filter and prof.name != profile_filter:
             continue
 
         resolved_prof_dir = Path(os.path.expanduser(prof.path))
@@ -830,89 +880,168 @@ def remove_hub(
     return {"dry_run": dry_run, "removed": removed}
 
 
+def _probe_path(path: Path) -> tuple[str, os.stat_result | None, str]:
+    """Stat path once, distinguishing missing vs permission-denied across Python 3.11-3.14+ and OSes."""
+    try:
+        return "ok", path.stat(), ""
+    except FileNotFoundError:
+        return "missing", None, ""
+    except NotADirectoryError:
+        return "not_dir", None, ""
+    except PermissionError as exc:
+        return "inaccessible", None, str(exc)
+    except OSError as exc:
+        return "error", None, str(exc)
+
+
+def _read_json_for_status(target: Path) -> tuple[str, dict[str, Any], str]:
+    """Read a JSON object for diagnostics without conflating PermissionError with missing files."""
+    state, st, err = _probe_path(target)
+    if state in ("missing", "not_dir"):
+        return "missing", {}, ""
+    if state == "inaccessible":
+        return "inaccessible", {}, err
+    if state != "ok" or st is None:
+        return "error", {}, f"cannot inspect {target}: {err}"
+    if not stat.S_ISREG(st.st_mode):
+        return "error", {}, f"expected regular file at {target}"
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing", {}, ""
+    except PermissionError as exc:
+        return "inaccessible", {}, str(exc)
+    except OSError as exc:
+        return "error", {}, f"cannot read {target}: {exc}"
+    if not raw_text.strip():
+        return "ok", {}, ""
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return "error", {}, f"broken JSON in {target}: {exc}"
+    if not isinstance(parsed, dict):
+        return "error", {}, f"expected JSON object in {target}"
+    return "ok", parsed, ""
+
+
 def collect_status(
     paths: HubPaths,
     *,
     home_dir: Path | None = None,
-    notion_client: NotionClient | None = None,
 ) -> dict[str, Any]:
-    """Collect full diagnostics for `hub status` (read-only)."""
+    """Collect full local diagnostics for `hub status` (read-only, sandbox-safe)."""
     eff_home = home_dir or Path.home()
     warnings: list[str] = []
 
-    home_exists = paths.home.is_dir()
-    data_writable = os.access(paths.data_dir, os.W_OK) if paths.data_dir.is_dir() else False
-    data_readable = os.access(paths.data_dir, os.R_OK) if paths.data_dir.is_dir() else False
+    home_state, home_st, _ = _probe_path(paths.home)
+    home_exists = home_state == "ok" and home_st is not None and stat.S_ISDIR(home_st.st_mode)
+    data_state, data_st, _ = _probe_path(paths.data_dir)
+    data_is_dir = data_state == "ok" and data_st is not None and stat.S_ISDIR(data_st.st_mode)
+    data_writable = os.access(paths.data_dir, os.W_OK) if data_is_dir else False
+    data_readable = os.access(paths.data_dir, os.R_OK) if data_is_dir else False
 
     cfg = load_config(paths)
-    default_notion_path = resolve_hub_path(cfg.default_notion_config, paths.home)
-    default_db_status = "missing"
-    default_db_id = ""
-    if default_notion_path.is_file():
+    default_db_status = "unconfigured"
+    default_data_source_id = ""
+    raw_ds = cfg.notion.get("data_source_id", "")
+    if raw_ds is not None and str(raw_ds).strip():
         try:
-            parsed = parse_notion_logger_file(default_notion_path, require_database_id=False)
-            default_db_id = parsed.database_id
-            eff_tok = parsed.token_path or str(cfg.notion.get("token_path", ""))
-            tok = read_token(eff_tok)
-            if not parsed.enabled:
-                default_db_status = "disabled"
-            elif notion_client is not None and parsed.database_id:
-                notion_client.inspect_database(parsed.database_id, tok, paths=None)
-                default_db_status = "ok"
-            else:
-                default_db_status = "ok"
+            default_data_source_id = validate_data_source_id(raw_ds)
+            eff_tok = str(cfg.notion.get("token_path", ""))
+            read_token(eff_tok)
+            default_db_status = "ok"
         except Exception as exc:
-            default_db_status = f"error: {exc}"
-            warnings.append(f"Default Notion config error: {exc}")
+            if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                default_db_status = "inaccessible"
+                warnings.append(f"Default Notion token inaccessible (sandbox/permission): {exc}")
+            else:
+                default_db_status = f"error: {exc}"
+                warnings.append(f"Default Notion config error: {exc}")
 
-    # Warn only for configured allowlist paths that do not exist on disk
+    # Inspect configured allowlist paths without conflating sandbox PermissionError with missing paths
     for entry in cfg.default_db_allowlist:
         p_check = eff_home / entry.path[2:] if (home_dir is not None and entry.path.startswith("~/")) else Path(os.path.expanduser(entry.path))
-        if not p_check.exists():
+        a_state, _, a_err = _probe_path(p_check)
+        if a_state in ("missing", "not_dir"):
             warnings.append(f"allowlist path does not exist: {entry.path}")
+        elif a_state == "inaccessible":
+            warnings.append(f"allowlist path inaccessible (sandbox/permission): {entry.path}")
+        elif a_state == "error":
+            warnings.append(f"cannot inspect allowlist path {entry.path}: {a_err}")
 
     pstatus = load_profile_status(paths)
     seen_map = pstatus.get("profiles") or {}
 
+    default_profile_keys = {
+        (
+            dp.agent,
+            normalize_path(
+                eff_home / dp.path[2:]
+                if home_dir is not None and dp.path.startswith("~/")
+                else Path(os.path.expanduser(dp.path))
+            ),
+        )
+        for dp in HubConfig.default().profiles
+    }
+
     profile_reports: list[dict[str, Any]] = []
-    registered_norm_paths: set[Path] = set()
     for prof in cfg.profiles:
         resolved_prof_dir = (
             eff_home / prof.path[2:]
             if home_dir is not None and prof.path.startswith("~/")
             else Path(os.path.expanduser(prof.path))
         )
-        registered_norm_paths.add(normalize_path(resolved_prof_dir))
+        is_custom_profile = (prof.agent, normalize_path(resolved_prof_dir)) not in default_profile_keys
+        if is_custom_profile:
+            d_state, d_st, d_err = _probe_path(resolved_prof_dir)
+            if d_state in ("missing", "not_dir"):
+                warnings.append(
+                    f"profile {prof.agent}:{prof.name} path does not exist: {resolved_prof_dir} "
+                    f"(run `hub profile remove {prof.agent} {prof.name}`)"
+                )
+            elif d_state == "inaccessible":
+                warnings.append(
+                    f"profile {prof.agent}:{prof.name} path inaccessible (sandbox/permission): {resolved_prof_dir}"
+                )
+            elif d_state == "error":
+                warnings.append(f"cannot inspect profile {prof.agent}:{prof.name} path {resolved_prof_dir}: {d_err}")
+            elif d_st is not None and not stat.S_ISDIR(d_st.st_mode):
+                warnings.append(f"profile {prof.agent}:{prof.name} path is not a directory: {resolved_prof_dir}")
+
         target_file = resolved_prof_dir / ("settings.json" if prof.agent == "claude" else "hooks.json")
 
-        registered = False
+        registered: bool | None = False
         other_stop_hooks = False
         parse_err = ""
-        if target_file.is_file():
-            try:
-                pdata, _ = _read_json_strict_or_empty(target_file)
-                if prof.agent in ("claude", "codex"):
-                    stops = ((pdata.get("hooks") or {}).get("Stop")) if isinstance(pdata.get("hooks"), dict) else None
-                    if isinstance(stops, list):
-                        for item in stops:
-                            if not isinstance(item, dict):
-                                continue
-                            inner = item.get("hooks")
-                            if isinstance(inner, list) and any(
-                                _is_agent_hub_command(h.get("command")) for h in inner if isinstance(h, dict)
-                            ):
-                                registered = True
-                            elif inner:
-                                other_stop_hooks = True
-                elif prof.agent == "agy":
-                    registered = AGENT_HUB_MARKER in pdata
-                    other_stop_hooks = any(
-                        k != AGENT_HUB_MARKER and isinstance(v, dict) and bool(v.get("Stop"))
-                        for k, v in pdata.items()
-                    )
-            except Exception as exc:
-                parse_err = str(exc)
-                warnings.append(parse_err)
+        hook_inaccessible = False
+        f_state, pdata, f_err = _read_json_for_status(target_file)
+        if f_state == "ok":
+            if prof.agent in ("claude", "codex"):
+                stops = ((pdata.get("hooks") or {}).get("Stop")) if isinstance(pdata.get("hooks"), dict) else None
+                if isinstance(stops, list):
+                    for item in stops:
+                        if not isinstance(item, dict):
+                            continue
+                        inner = item.get("hooks")
+                        if isinstance(inner, list) and any(
+                            _is_agent_hub_command(h.get("command")) for h in inner if isinstance(h, dict)
+                        ):
+                            registered = True
+                        elif inner:
+                            other_stop_hooks = True
+            elif prof.agent == "agy":
+                registered = AGENT_HUB_MARKER in pdata
+                other_stop_hooks = any(
+                    k != AGENT_HUB_MARKER and isinstance(v, dict) and bool(v.get("Stop"))
+                    for k, v in pdata.items()
+                )
+        elif f_state == "inaccessible":
+            registered = None
+            hook_inaccessible = True
+            warnings.append(f"cannot inspect hook config (sandbox/permission): {target_file}")
+        elif f_state == "error":
+            parse_err = f_err
+            warnings.append(parse_err)
 
         if other_stop_hooks:
             warnings.append(f"Other Stop hooks coexist in {target_file}")
@@ -928,35 +1057,29 @@ def collect_status(
             "last_seen_at": last_info.get("last_seen_at", ""),
             "last_result": last_info.get("last_result", ""),
         }
-        if prof.agent == "codex":
-            rep["trust_state"] = "unknown"
+        if hook_inaccessible:
+            rep["inaccessible"] = True
         if prof.agent == "agy":
             agy_settings = eff_home / ".gemini" / "antigravity-cli" / "settings.json"
-            has_read_rule = False
-            if agy_settings.is_file():
-                try:
-                    sdata, _ = _read_json_strict_or_empty(agy_settings)
-                    allow = ((sdata.get("permissions") or {}).get("allow")) if isinstance(sdata.get("permissions"), dict) else None
-                    if isinstance(allow, list):
-                        has_read_rule = _agy_read_rule(paths) in allow
-                except Exception:
-                    pass
+            has_read_rule: bool | None = False
+            s_state, sdata, s_err = _read_json_for_status(agy_settings)
+            if s_state == "ok":
+                allow = ((sdata.get("permissions") or {}).get("allow")) if isinstance(sdata.get("permissions"), dict) else None
+                if isinstance(allow, list):
+                    has_read_rule = _agy_read_rule(paths) in allow
+            elif s_state == "inaccessible":
+                has_read_rule = None
+                warnings.append(f"cannot inspect agy settings (sandbox/permission): {agy_settings}")
+            elif s_state == "error":
+                has_read_rule = None
+                warnings.append(s_err)
             rep["read_allow_rule"] = has_read_rule
         if parse_err:
             rep["error"] = parse_err
         profile_reports.append(rep)
 
-    # Check active CLAUDE_CONFIG_DIR / CODEX_HOME env vars against registered profiles
-    for env_key, expected_agent in (("CLAUDE_CONFIG_DIR", "claude"), ("CODEX_HOME", "codex")):
-        val = os.environ.get(env_key, "").strip()
-        if val and normalize_path(val) not in registered_norm_paths:
-            warnings.append(
-                f"Active {env_key}={val} is not in registered profiles (`hub profile add {expected_agent} {val}`)"
-            )
-
     # Turn queue counts
-    counts = {"total": 0, "pending": 0, "retry_wait": 0, "failed": 0, "synced": 0, "local_only": 0}
-    next_retry_at = ""
+    counts = {"total": 0, "pending": 0, "failed": 0, "synced": 0, "local_only": 0}
     for fpath in iter_turn_files(paths, reverse=False):
         turn = read_turn(fpath)
         if turn is None:
@@ -964,64 +1087,197 @@ def collect_status(
         counts["total"] += 1
         if turn.summary.status == "failed" or turn.notion.status == "failed":
             counts["failed"] += 1
-        elif turn.summary.status == "retry_wait" or turn.notion.status == "retry_wait":
-            counts["retry_wait"] += 1
-            cand_at = turn.summary.next_retry_at or turn.notion.next_retry_at
-            if cand_at and (not next_retry_at or cand_at < next_retry_at):
-                next_retry_at = cand_at
-        elif turn.summary.status == "pending" or turn.notion.status == "pending":
+        elif turn.summary.status in ("pending", "retry_wait") or turn.notion.status in ("pending", "retry_wait"):
             counts["pending"] += 1
         elif turn.notion.status == "synced":
             counts["synced"] += 1
         elif turn.notion.status == "local_only":
             counts["local_only"] += 1
 
-    has_issue = bool(parse_err for rep in profile_reports if "error" in rep) or default_db_status.startswith("error:")
+    sum_agent = str(cfg.summary.get("agent", DEFAULT_SUMMARY_AGENT) or DEFAULT_SUMMARY_AGENT).strip().lower()
+    if cfg.summary.get("enabled", True) and sum_agent not in SUPPORTED_SUMMARY_AGENTS:
+        warnings.append(
+            f"Unsupported summary.agent '{sum_agent}' in {paths.config_file} "
+            f"(expected one of: {', '.join(SUPPORTED_SUMMARY_AGENTS)})"
+        )
+
     return {
         "hub_home": str(paths.home),
         "home_exists": home_exists,
         "data_readable": data_readable,
         "data_writable": data_writable,
-        "default_notion_config": str(default_notion_path),
+        "default_notion_config": str(paths.config_file),
         "default_db_status": default_db_status,
-        "default_db_id": default_db_id,
+        "default_data_source_id": default_data_source_id,
         "default_db_allowlist": [{"path": e.path, "mode": e.mode} for e in cfg.default_db_allowlist],
+        "summary": dict(cfg.summary),
         "profiles": profile_reports,
         "turns": counts,
-        "next_retry_at": next_retry_at,
         "warnings": warnings,
-        "has_strict_error": has_issue or any("not in registered profiles" in w for w in warnings),
     }
 
 
-def add_profile(paths: HubPaths, agent: str, path: str, *, name: str | None = None) -> ProfileEntry:
+def add_profile(
+    paths: HubPaths,
+    agent: str,
+    path: str,
+    *,
+    name: str | None = None,
+    home_dir: Path | None = None,
+) -> ProfileEntry:
+    """Validate path & alias uniqueness, install Stop hook, then persist to config.json atomically."""
+    eff_home = home_dir or Path.home()
+    resolved_dir = validate_profile_path(agent, path, home_dir=home_dir)
+    norm_new = normalize_path(resolved_dir)
+
     cfg = load_config(paths)
-    alias = name or Path(os.path.expanduser(path)).name.lstrip(".") or agent
+    alias = (name or "").strip() or default_profile_alias(agent, path, home_dir=home_dir)
+
+    # Check duplicate alias BEFORE installing hook so external settings files remain untouched on error
+    existing_by_path: ProfileEntry | None = None
     for prof in cfg.profiles:
-        if prof.agent == agent and normalize_path(prof.path) == normalize_path(path):
-            prof.name = alias
-            prof.enabled = True
-            save_config(paths, cfg)
-            return prof
+        if prof.agent != agent:
+            continue
+        prof_norm = normalize_path(_resolve_profile_dir(prof.path, eff_home, home_dir))
+        if prof_norm == norm_new:
+            existing_by_path = prof
+        elif prof.name == alias:
+            raise ValueError(
+                f"profile alias '{agent}:{alias}' is already used by {prof.path}; "
+                f"pass --name to specify a different alias"
+            )
+
+    # Install/validate hook BEFORE updating config.json so broken JSON never leaves a half-registered profile
+    target_file = resolved_dir / ("settings.json" if agent == "claude" else "hooks.json")
+    cmd = _hook_command_for_agent(paths, agent)
+    if agent in ("claude", "codex"):
+        _upsert_claude_codex_hook(paths, target_file, cmd, dry_run=False)
+    else:
+        _upsert_agy_hook(paths, target_file, cmd, dry_run=False)
+        agy_settings = eff_home / ".gemini" / "antigravity-cli" / "settings.json"
+        _upsert_agy_permissions(paths, agy_settings, dry_run=False)
+
+    if existing_by_path is not None:
+        existing_by_path.name = alias
+        existing_by_path.enabled = True
+        save_config(paths, cfg)
+        return existing_by_path
+
     entry = ProfileEntry(agent=agent, name=alias, path=path, enabled=True)
     cfg.profiles.append(entry)
     save_config(paths, cfg)
     return entry
 
 
-def remove_profile(paths: HubPaths, agent: str, name_or_path: str) -> bool:
+def add_profile_interactive(
+    paths: HubPaths,
+    *,
+    input_fn: Any = input,
+    output_fn: Any = print,
+    home_dir: Path | None = None,
+) -> ProfileEntry | None:
+    """Scan unregistered profile candidates and guide interactive selection or manual entry."""
+    eff_home = home_dir or Path.home()
     cfg = load_config(paths)
-    before = len(cfg.profiles)
-    cfg.profiles = [
+    known = {
+        (p.agent, normalize_path(_resolve_profile_dir(p.path, eff_home, home_dir)))
+        for p in cfg.profiles
+    }
+    candidates = [
+        c
+        for c in scan_profile_candidates(eff_home)
+        if (c["agent"], normalize_path(c["path"])) not in known
+    ]
+
+    agent = ""
+    raw_path = ""
+    if candidates:
+        output_fn("Unregistered profile candidates:")
+        for idx, cand in enumerate(candidates, start=1):
+            output_fn(f"  [{idx}] {cand['agent']}:{cand['name']} -> {cand['path']}")
+        output_fn("  [m] Enter agent & path manually")
+        output_fn("  [q] Cancel")
+        choice = input_fn("Select profile to add: ").strip().lower()
+        if not choice or choice == "q":
+            return None
+        if choice.isdigit():
+            sel = int(choice)
+            if 1 <= sel <= len(candidates):
+                chosen = candidates[sel - 1]
+                agent = chosen["agent"]
+                raw_path = chosen["path"]
+            else:
+                raise ValueError(f"invalid selection: {choice!r}")
+        elif choice != "m":
+            raise ValueError(f"invalid selection: {choice!r}")
+    else:
+        output_fn("No unregistered profile directories discovered under home.")
+
+    if not agent:
+        agent = input_fn("Agent (claude/codex/agy, leave empty to cancel): ").strip().lower()
+        if not agent:
+            return None
+        if agent not in ("claude", "codex", "agy"):
+            raise ValueError(f"unsupported agent: {agent}")
+        if agent == "agy":
+            entered_path = input_fn("Profile path [~/.gemini/config]: ").strip()
+            raw_path = entered_path or "~/.gemini/config"
+        else:
+            raw_path = input_fn("Profile directory path: ").strip()
+            if not raw_path:
+                return None
+
+    validate_profile_path(agent, raw_path, home_dir=home_dir)
+    suggested = default_profile_alias(agent, raw_path, home_dir=home_dir)
+    alias_input = input_fn(f"Alias [{suggested}] (press Enter to keep): ").strip()
+    return add_profile(paths, agent, raw_path, name=alias_input or suggested, home_dir=home_dir)
+
+
+def remove_profile(
+    paths: HubPaths,
+    agent: str,
+    name_or_path: str,
+    *,
+    home_dir: Path | None = None,
+) -> bool:
+    """Remove Stop hook (and global agy allow rule if last agy profile), then delete from config.json.
+
+    Missing directories/hook files are skipped cleanly; broken JSON aborts without modifying config.json.
+    """
+    eff_home = home_dir or Path.home()
+    cfg = load_config(paths)
+    norm_input = normalize_path(_resolve_profile_dir(name_or_path, eff_home, home_dir))
+    matched = [
         p
         for p in cfg.profiles
-        if not (
-            p.agent == agent
-            and (p.name == name_or_path or normalize_path(p.path) == normalize_path(name_or_path))
+        if p.agent == agent
+        and (
+            p.name == name_or_path
+            or normalize_path(_resolve_profile_dir(p.path, eff_home, home_dir)) == norm_input
         )
     ]
-    if len(cfg.profiles) == before:
+    if not matched:
         return False
+    if len(matched) > 1:
+        paths_list = ", ".join(p.path for p in matched)
+        raise ValueError(
+            f"ambiguous profile '{agent}:{name_or_path}' matches multiple paths ({paths_list}); "
+            f"specify the exact profile path"
+        )
+
+    prof = matched[0]
+    resolved_dir = _resolve_profile_dir(prof.path, eff_home, home_dir)
+    target_file = resolved_dir / ("settings.json" if prof.agent == "claude" else "hooks.json")
+    if prof.agent in ("claude", "codex"):
+        _remove_claude_codex_hook(paths, target_file, dry_run=False)
+    elif prof.agent == "agy":
+        _remove_agy_hook(paths, target_file, dry_run=False)
+        remaining_agy = [p for p in cfg.profiles if p is not prof and p.agent == "agy"]
+        if not remaining_agy:
+            agy_settings = eff_home / ".gemini" / "antigravity-cli" / "settings.json"
+            _remove_agy_permissions(paths, agy_settings, dry_run=False)
+
+    cfg.profiles = [p for p in cfg.profiles if p is not prof]
     save_config(paths, cfg)
     return True
 

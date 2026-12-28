@@ -9,14 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from .models import AllowlistEntry, HubConfig, NotionTarget
-from .paths import HubPaths, resolve_hub_path
+from .paths import HubPaths
 from .platform_compat import atomic_write_json, is_subpath, normalize_path
 
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_URL_HEX32_RE = re.compile(r"([0-9a-fA-F]{32})(?:[?#].*)?$")
 
 
 @dataclass
@@ -25,7 +24,7 @@ class ParsedNotionConfig:
 
     path: Path
     enabled: bool = True
-    database_id: str = ""
+    data_source_id: str = ""
     token_path: str = ""
     project_name: str = ""
 
@@ -40,35 +39,16 @@ class TargetResolution:
     notion_target: NotionTarget
 
 
-def validate_database_id(raw: object) -> str:
+def validate_data_source_id(raw: object) -> str:
     """Validate 32-char hex or UUID and return normalized lowercase 32-char hex."""
     if not isinstance(raw, str):
-        raise ValueError("database_id must be a string")
+        raise ValueError("data_source_id must be a string")
     text = raw.strip()
     if _HEX32_RE.match(text):
         return text.lower()
     if _UUID_RE.match(text):
         return text.replace("-", "").lower()
-    raise ValueError(f"invalid database_id format: {text!r}")
-
-
-def parse_database_id_or_url(raw: str) -> str:
-    """Extract and normalize a 32-char hex database ID from an ID, UUID, or Notion URL."""
-    text = raw.strip()
-    try:
-        return validate_database_id(text)
-    except ValueError:
-        pass
-    match = _URL_HEX32_RE.search(text.rstrip("/"))
-    if match:
-        return match.group(1).lower()
-    # Try finding a hyphenated UUID inside URL path
-    cleaned = text.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
-    if "-" in cleaned:
-        tail = cleaned.rsplit("-", 1)[-1]
-        if _HEX32_RE.match(tail):
-            return tail.lower()
-    raise ValueError(f"could not extract valid Notion database ID from: {raw!r}")
+    raise ValueError(f"invalid data_source_id format: {text!r}")
 
 
 def load_config(paths: HubPaths) -> HubConfig:
@@ -87,8 +67,8 @@ def save_config(paths: HubPaths, cfg: HubConfig) -> None:
     atomic_write_json(paths.config_file, cfg.to_dict(), mode=0o600, dir_mode=0o700)
 
 
-def parse_notion_logger_file(path: Path, *, require_database_id: bool = False) -> ParsedNotionConfig:
-    """Parse and validate a .notion-logger.json file strictly."""
+def parse_notion_logger_file(path: Path) -> ParsedNotionConfig:
+    """Parse and validate a repo .notion-logger.json file strictly."""
     try:
         with open(path, encoding="utf-8") as fh:
             raw: Any = json.load(fh)
@@ -104,12 +84,15 @@ def parse_notion_logger_file(path: Path, *, require_database_id: bool = False) -
     if not isinstance(enabled_raw, bool):
         raise ValueError(f"'enabled' must be boolean in {path}")
 
-    db_raw = raw.get("database_id")
-    db_id = ""
-    if db_raw is not None and db_raw != "":
-        db_id = validate_database_id(db_raw)
-    elif require_database_id and enabled_raw:
-        raise ValueError(f"missing required 'database_id' in {path}")
+    ds_raw = raw.get("data_source_id")
+    ds_id = ""
+    if ds_raw is not None and ds_raw != "":
+        ds_id = validate_data_source_id(ds_raw)
+    elif raw.get("database_id") not in (None, "") and enabled_raw:
+        raise ValueError(
+            f"legacy 'database_id' in {path} is no longer supported; replace it with 'data_source_id' "
+            f"(Notion DB: Settings -> Manage data sources -> ... -> Copy data source ID)"
+        )
 
     token_raw = raw.get("token_path", "")
     if token_raw is None:
@@ -126,7 +109,7 @@ def parse_notion_logger_file(path: Path, *, require_database_id: bool = False) -
     return ParsedNotionConfig(
         path=path,
         enabled=enabled_raw,
-        database_id=db_id,
+        data_source_id=ds_id,
         token_path=token_raw.strip(),
         project_name=proj_raw.strip(),
     )
@@ -198,40 +181,31 @@ def match_allowlist(cwd: str | Path, allowlist: list[AllowlistEntry]) -> bool:
 
 
 def _resolve_default_notion(cfg: HubConfig, paths: HubPaths, *, token_override: str = "") -> NotionTarget:
-    default_cfg_path = resolve_hub_path(cfg.default_notion_config, paths.home)
     global_token = str(cfg.notion.get("token_path", "~/keyfiles/notion_token.txt"))
-    if not default_cfg_path.exists():
+    eff_token = token_override or global_token
+    raw_ds = cfg.notion.get("data_source_id", "")
+    if raw_ds is None or (isinstance(raw_ds, str) and not raw_ds.strip()):
         return NotionTarget(
             source="none",
-            config_path=str(default_cfg_path),
-            database_id="",
-            token_path=token_override or global_token,
-            error="",
-        )
-    try:
-        parsed = parse_notion_logger_file(default_cfg_path, require_database_id=True)
-    except ValueError as exc:
-        return NotionTarget(
-            source="error",
-            config_path=str(default_cfg_path),
-            database_id="",
-            token_path=token_override or global_token,
-            error=str(exc),
-        )
-
-    eff_token = token_override or parsed.token_path or global_token
-    if not parsed.enabled:
-        return NotionTarget(
-            source="none",
-            config_path=str(default_cfg_path),
-            database_id=parsed.database_id,
+            config_path=str(paths.config_file),
+            data_source_id="",
             token_path=eff_token,
             error="",
         )
+    try:
+        norm_ds = validate_data_source_id(raw_ds)
+    except ValueError as exc:
+        return NotionTarget(
+            source="error",
+            config_path=str(paths.config_file),
+            data_source_id="",
+            token_path=eff_token,
+            error=f"invalid notion.data_source_id in {paths.config_file}: {exc}",
+        )
     return NotionTarget(
         source="default",
-        config_path=str(default_cfg_path),
-        database_id=parsed.database_id,
+        config_path=str(paths.config_file),
+        data_source_id=norm_ds,
         token_path=eff_token,
         error="",
     )
@@ -251,7 +225,7 @@ def resolve_target(
 
     if repo_cfg_path is not None:
         try:
-            parsed = parse_notion_logger_file(repo_cfg_path, require_database_id=False)
+            parsed = parse_notion_logger_file(repo_cfg_path)
         except ValueError as exc:
             # Fail-closed: NEVER fall back to default DB when repo config is broken!
             return TargetResolution(
@@ -261,7 +235,7 @@ def resolve_target(
                 notion_target=NotionTarget(
                     source="error",
                     config_path=str(repo_cfg_path),
-                    database_id="",
+                    data_source_id="",
                     token_path=global_token,
                     error=str(exc),
                 ),
@@ -277,12 +251,12 @@ def resolve_target(
                 notion_target=NotionTarget(
                     source="none",
                     config_path=str(repo_cfg_path),
-                    database_id=parsed.database_id,
+                    data_source_id=parsed.data_source_id,
                     token_path=eff_token,
                     error="",
                 ),
             )
-        if parsed.database_id:
+        if parsed.data_source_id:
             return TargetResolution(
                 allowed=True,
                 project_root=str(project_root),
@@ -290,12 +264,12 @@ def resolve_target(
                 notion_target=NotionTarget(
                     source="repo",
                     config_path=str(repo_cfg_path),
-                    database_id=parsed.database_id,
+                    data_source_id=parsed.data_source_id,
                     token_path=eff_token,
                     error="",
                 ),
             )
-        # database_id intentionally omitted -> fall back to default DB config
+        # data_source_id intentionally omitted -> fall back to default Notion config
         target = _resolve_default_notion(cfg, paths, token_override=parsed.token_path)
         return TargetResolution(
             allowed=True,

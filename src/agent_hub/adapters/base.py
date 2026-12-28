@@ -405,9 +405,6 @@ def _segment_is_readonly(seg: str) -> bool:
                 return True
         return False
 
-    if cmd == "rex":
-        return bool(args) and args[0] in ("capture", "list", "status", "version", "help")
-
     return cmd in READONLY_BASH
 
 

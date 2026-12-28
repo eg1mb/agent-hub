@@ -1,5 +1,5 @@
 {
-  "database_id": "<database_id_32_hex>",
+  "data_source_id": "<data_source_id_32_hex>",
   "token_path": "~/keyfiles/notion_token.txt",
   "project_name": "my-project",
   "enabled": true

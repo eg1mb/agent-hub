@@ -1,6 +1,5 @@
 {
   "schema_version": 1,
-  "default_notion_config": ".notion-logger.json",
   "default_db_allowlist": [
     {
       "path": "~/workspace",
@@ -8,32 +7,20 @@
     }
   ],
   "notion": {
+    "data_source_id": "",
     "token_path": "~/keyfiles/notion_token.txt",
-    "api_version": "2022-06-28",
     "timeout_sec": 30,
     "write_agent_property": false
   },
   "summary": {
     "enabled": true,
-    "model": "gemini-4-hydrogen-medium",
-    "print_timeout": "60s",
-    "worker_timeout_sec": 90,
-    "max_prompt_chars": 3000,
-    "max_response_head_chars": 2000,
-    "max_response_tail_chars": 2000,
-    "max_actions_in_prompt": 30,
-    "max_retries": 5,
-    "retry_backoff_sec": [30, 120, 600, 1800, 7200],
-    "isolate_cwd": true,
-    "disable_tools": true
+    "agent": "agy",
+    "model": "",
+    "effort": "",
+    "timeout_sec": 90
   },
   "subagent_policy": "skip",
   "non_interactive_policy": "skip",
-  "worker": {
-    "max_retries": 5,
-    "retry_backoff_sec": [30, 120, 600, 1800, 7200],
-    "max_actions_in_log": 50
-  },
   "profiles": [
     {
       "agent": "claude",

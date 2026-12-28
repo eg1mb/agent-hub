@@ -48,7 +48,6 @@ class TestReadonlyCliAndPerformance(unittest.TestCase):
             cwd=str(self.proj_a_sub),
             project_root=str(self.proj_a.resolve()),
             project="shared-name",
-            rex_block="",
             occurred_at="2026-12-18T09:00:00+09:00",
             occurred_date="2026-12-18",
             occurred_time="09:00",
@@ -70,7 +69,6 @@ class TestReadonlyCliAndPerformance(unittest.TestCase):
             cwd=str(self.proj_b),
             project_root=str(self.proj_b.resolve()),
             project="shared-name",
-            rex_block="",
             occurred_at="2026-12-18T09:05:00+09:00",
             occurred_date="2026-12-18",
             occurred_time="09:05",
@@ -130,9 +128,9 @@ class TestReadonlyCliAndPerformance(unittest.TestCase):
         self.assertEqual(res_all.returncode, 0)
         self.assertEqual(len(json.loads(res_all.stdout)["turns"]), 2)
 
-        # `hub handoff` and `hub show` prefix match
+        # `hub handoff --path` matches recorded path directly (including subfolders) and `hub show` prefix match
         res_hand = subprocess.run(
-            [sys.executable, "-m", "agent_hub", "handoff", "--cwd", str(self.proj_a_sub)],
+            [sys.executable, "-m", "agent_hub", "handoff", "--path", str(self.proj_a_sub)],
             text=True,
             capture_output=True,
             env=env,
@@ -154,13 +152,69 @@ class TestReadonlyCliAndPerformance(unittest.TestCase):
         unlisted = self.root / "unlisted-dir"
         unlisted.mkdir()
         res_empty = subprocess.run(
-            [sys.executable, "-m", "agent_hub", "recent", "--cwd", str(unlisted)],
+            [sys.executable, "-m", "agent_hub", "recent"],
+            cwd=str(unlisted),
             text=True,
             capture_output=True,
             env=env,
         )
         self.assertEqual(res_empty.returncode, 0)
         self.assertIn("not in allowlist", res_empty.stdout)
+
+        # `--project` without `--all` searches across project_roots (unless `--path` is explicitly provided)
+        res_proj = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "recent", "--project", "shared-name", "--json"],
+            cwd=str(unlisted),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(res_proj.returncode, 0, msg=res_proj.stderr)
+        self.assertEqual(len(json.loads(res_proj.stdout)["turns"]), 2)
+
+        res_proj_hand = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "handoff", "--project", "shared-name", "--json"],
+            cwd=str(unlisted),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(res_proj_hand.returncode, 0, msg=res_proj_hand.stderr)
+        self.assertEqual(len(json.loads(res_proj_hand.stdout)["handoffs"]), 2)
+
+        res_proj_path = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "recent", "--project", "shared-name", "--path", str(self.proj_a), "--json"],
+            cwd=str(unlisted),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(res_proj_path.returncode, 0, msg=res_proj_path.stderr)
+        self.assertEqual(len(json.loads(res_proj_path.stdout)["turns"]), 1)
+        self.assertEqual(json.loads(res_proj_path.stdout)["turns"][0]["title"], "Area1")
+
+        # Parent directory matches both recorded projects under self.root without any .git traversal
+        res_parent = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "recent", "--path", str(self.root), "--json"],
+            cwd=str(unlisted),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(res_parent.returncode, 0, msg=res_parent.stderr)
+        self.assertEqual(len(json.loads(res_parent.stdout)["turns"]), 2)
+
+        # Deleted / non-existent recorded path still matches cleanly without touching disk
+        deleted_repo = str(self.root / "deleted-old-repo")
+        res_deleted = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "recent", "--path", deleted_repo, "--json"],
+            cwd=str(unlisted),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(res_deleted.returncode, 0, msg=res_deleted.stderr)
+        self.assertEqual(json.loads(res_deleted.stdout)["turns"], [])
 
     def test_hook_latency_under_50ms_for_200kb_jsonl(self) -> None:
         ws = self.root / "perf-ws"

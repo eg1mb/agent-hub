@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from agent_hub.config import load_config, save_config
 from agent_hub.hooks_mgr import (
     _expose_cli_windows,
     _merge_windows_user_path,
@@ -17,11 +20,15 @@ from agent_hub.hooks_mgr import (
     _remove_cli_windows,
     add_allowlist,
     add_profile,
+    add_profile_interactive,
     collect_status,
+    default_profile_alias,
     remove_hub,
+    remove_profile,
     scan_profile_candidates,
     setup_hub,
 )
+from agent_hub.models import ProfileEntry
 from agent_hub.paths import HubPaths
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
@@ -38,13 +45,13 @@ class TestHooksManager(unittest.TestCase):
         (self.hub_home / "data").mkdir(parents=True)
         self.paths = HubPaths.from_env(self.hub_home)
 
-        # Pre-populate realistic Claude, Codex, and agy config files with non-hub settings & Rex hooks
+        # Pre-populate realistic Claude, Codex, and agy config files with non-hub settings & existing hooks
         (self.fake_home / ".claude").mkdir()
         (self.fake_home / ".claude" / "settings.json").write_text(
             json.dumps({
                 "model": "claude-sonnet",
                 "hooks": {
-                    "SessionStart": [{"hooks": [{"type": "command", "command": "rex hook session"}]}],
+                    "SessionStart": [{"hooks": [{"type": "command", "command": "custom-tool hook session"}]}],
                     "Stop": [{"hooks": [{"type": "command", "command": "legacy_custom_stop.py"}]}],
                 },
             }),
@@ -54,7 +61,7 @@ class TestHooksManager(unittest.TestCase):
         (self.fake_home / ".codex" / "hooks.json").write_text(
             json.dumps({
                 "hooks": {
-                    "SessionStart": [{"hooks": [{"type": "command", "command": "rex codex start"}]}],
+                    "SessionStart": [{"hooks": [{"type": "command", "command": "custom-tool codex start"}]}],
                 }
             }),
             encoding="utf-8",
@@ -74,7 +81,6 @@ class TestHooksManager(unittest.TestCase):
         res1 = setup_hub(
             self.paths,
             non_interactive=True,
-            database_id="aaaabbbbccccddddeeeeffff00001111",
             home_dir=self.fake_home,
         )
         # Empty allowlist is valid -> reported in infos, NOT warnings
@@ -109,10 +115,11 @@ class TestHooksManager(unittest.TestCase):
         add_allowlist(self.paths, str(self.fake_home / "ws"), mode="prefix")
 
         st = collect_status(self.paths, home_dir=self.fake_home)
-        self.assertEqual(st["profiles"][1]["trust_state"], "unknown")  # codex
+        self.assertNotIn("trust_state", st["profiles"][1])  # codex
+        self.assertNotIn("has_strict_error", st)
         self.assertTrue(st["profiles"][2]["read_allow_rule"])  # agy
 
-        # Remove cleans ONLY agent-hub items while keeping Rex SessionStart, legacy stop, model, and other agy rules
+        # Remove cleans ONLY agent-hub items while keeping existing SessionStart, legacy stop, model, and other agy rules
         remove_hub(self.paths, home_dir=self.fake_home)
         claude_final = json.loads((self.fake_home / ".claude" / "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_final["model"], "claude-sonnet")
@@ -235,6 +242,291 @@ class TestHooksManager(unittest.TestCase):
         self.assertTrue(foreign_hub.is_file())
         self.assertFalse(foreign_hub.is_symlink())
         self.assertFalse((local_bin / "agent-hub").is_symlink())
+
+    def test_profile_add_and_remove_sync_hooks_atomically(self) -> None:
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+        work_dir = self.fake_home / ".claude-work"
+        work_settings = work_dir / "settings.json"
+        self.assertFalse(work_settings.exists())
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "AGENT_HUB_HOME": str(self.hub_home),
+            "PYTHONPATH": str(SRC_DIR),
+        }
+        # `profile add` installs hook immediately without needing a separate `setup`
+        proc_add = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "profile", "add", "claude", str(work_dir), "--name", "work"],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(proc_add.returncode, 0, msg=proc_add.stderr)
+        self.assertTrue(work_settings.is_file())
+        self.assertIn("agent-hub", work_settings.read_text(encoding="utf-8"))
+
+        # `profile remove` (by path, no --remove-hook flag) removes hook and config entry
+        proc_rm = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "profile", "remove", "claude", str(work_dir)],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(proc_rm.returncode, 0, msg=proc_rm.stderr)
+        after = json.loads(work_settings.read_text(encoding="utf-8"))
+        self.assertNotIn("Stop", after.get("hooks", {}))
+        st = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertFalse(any(p["name"] == "work" for p in st["profiles"]))
+
+    def test_profile_add_edge_cases_missing_dir_and_broken_json(self) -> None:
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+
+        # 1) Non-existent directory -> raises ValueError, does NOT create dir or add to config
+        typo_dir = self.fake_home / ".claude-persnal"
+        with self.assertRaises(ValueError):
+            add_profile(self.paths, "claude", str(typo_dir), name="persnal", home_dir=self.fake_home)
+        self.assertFalse(typo_dir.exists())
+        st1 = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertFalse(any(p["name"] == "persnal" for p in st1["profiles"]))
+
+        # 2) Existing dir with broken JSON -> aborts before saving config.json or modifying target
+        broken_dir = self.fake_home / ".claude-broken"
+        broken_dir.mkdir()
+        broken_settings = broken_dir / "settings.json"
+        broken_settings.write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            add_profile(self.paths, "claude", str(broken_dir), name="broken", home_dir=self.fake_home)
+        self.assertEqual(broken_settings.read_text(encoding="utf-8"), "{broken json")
+        st2 = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertFalse(any(p["name"] == "broken" for p in st2["profiles"]))
+
+        # 4) Running `profile add` before `setup` (bin/agent-hub missing) emits warning only
+        fresh_hub = self.root / "fresh_hub"
+        fresh_prof = self.fake_home / ".claude-fresh"
+        fresh_prof.mkdir()
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "AGENT_HUB_HOME": str(fresh_hub),
+            "PYTHONPATH": str(SRC_DIR),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", "agent_hub", "profile", "add", "claude", str(fresh_prof), "--name", "fresh"],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("run `hub setup` first", proc.stderr)
+        self.assertFalse((fresh_hub / "bin" / "agent-hub").exists())
+
+    def test_profile_remove_edge_cases_deleted_dir_and_broken_json_option_a(self) -> None:
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+        work_dir = self.fake_home / ".claude-work"
+        add_profile(self.paths, "claude", str(work_dir), name="work", home_dir=self.fake_home)
+
+        # 3-A) Broken JSON in target file -> abort without removing profile from config.json
+        work_settings = work_dir / "settings.json"
+        work_settings.write_text("{malformed,", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            remove_profile(self.paths, "claude", "work", home_dir=self.fake_home)
+        self.assertEqual(work_settings.read_text(encoding="utf-8"), "{malformed,")
+        st_still = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertTrue(any(p["name"] == "work" for p in st_still["profiles"]))
+
+        # 3-B) Deleted profile directory -> cleanly removes profile from config.json without error
+        shutil.rmtree(work_dir)
+        ok = remove_profile(self.paths, "claude", "work", home_dir=self.fake_home)
+        self.assertTrue(ok)
+        st_after = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertFalse(any(p["name"] == "work" for p in st_after["profiles"]))
+
+    def test_default_profile_alias_prefix_stripping_rules(self) -> None:
+        cases = [
+            ("claude", "~/.claude", "default"),
+            ("claude", "~/.claude-personal", "personal"),
+            ("claude", "~/.claude_work", "work"),
+            ("claude", "~/.claude.biz", "biz"),
+            ("claude", "~/.claudeWork", "Work"),
+            ("claude", "~/.claude2", "2"),
+            ("claude", "~/.claude-work-", "work"),
+            ("claude", "~/.claude-work-2", "work-2"),
+            ("claude", "~/.claude---", "claude---"),
+            ("claude", "~/claude-work", "work"),
+            ("codex", "~/.codex", "default"),
+            ("codex", "~/.codex_biz_", "biz"),
+            ("agy", "~/.gemini/config", "default"),
+        ]
+        for agent, raw_path, expected in cases:
+            with self.subTest(agent=agent, raw_path=raw_path):
+                self.assertEqual(default_profile_alias(agent, raw_path, home_dir=self.fake_home), expected)
+
+    def test_profile_path_whitelist_and_duplicate_alias_guards(self) -> None:
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+
+        # Cross-agent anti-patterns are blocked before creating any hook file
+        with self.assertRaises(ValueError):
+            add_profile(self.paths, "agy", str(self.fake_home / ".claude"), home_dir=self.fake_home)
+        self.assertFalse((self.fake_home / ".claude" / "hooks.json").exists())
+
+        with self.assertRaises(ValueError):
+            add_profile(self.paths, "codex", str(self.fake_home / ".claude-work"), home_dir=self.fake_home)
+        self.assertFalse((self.fake_home / ".claude-work" / "hooks.json").exists())
+
+        random_dir = self.fake_home / "random-dir"
+        random_dir.mkdir()
+        with self.assertRaises(ValueError):
+            add_profile(self.paths, "claude", str(random_dir), home_dir=self.fake_home)
+        self.assertFalse((random_dir / "settings.json").exists())
+
+        # Duplicate alias within same agent is blocked BEFORE writing hook to second dir
+        work_a = self.fake_home / ".claude-work"
+        work_b = self.fake_home / ".claude-work-b"
+        work_b.mkdir()
+        p_a = add_profile(self.paths, "claude", str(work_a), home_dir=self.fake_home)
+        self.assertEqual(p_a.name, "work")
+        with self.assertRaises(ValueError):
+            add_profile(self.paths, "claude", str(work_b), name="work", home_dir=self.fake_home)
+        self.assertFalse((work_b / "settings.json").exists())
+
+        # Same alias across DIFFERENT agents (claude:work and codex:work) IS allowed
+        codex_work = self.fake_home / ".codex-work"
+        codex_work.mkdir()
+        p_codex = add_profile(self.paths, "codex", str(codex_work), home_dir=self.fake_home)
+        self.assertEqual(p_codex.name, "work")
+
+        # Ambiguous pre-existing duplicate alias blocks bulk removal by name, succeeds by exact path
+        cfg = load_config(self.paths)
+        cfg.profiles.append(ProfileEntry(agent="claude", name="work", path=str(work_b), enabled=True))
+        save_config(self.paths, cfg)
+        with self.assertRaises(ValueError) as ctx:
+            remove_profile(self.paths, "claude", "work", home_dir=self.fake_home)
+        self.assertIn("ambiguous", str(ctx.exception))
+        self.assertTrue(remove_profile(self.paths, "claude", str(work_b), home_dir=self.fake_home))
+
+    def test_first_setup_skips_missing_defaults_agy_symmetric_remove_and_interactive_add(self) -> None:
+        # Remove ~/.codex BEFORE first-time setup -> setup must NOT create or register codex
+        shutil.rmtree(self.fake_home / ".codex")
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+        self.assertFalse((self.fake_home / ".codex").exists())
+        st1 = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertFalse(any(p["agent"] == "codex" for p in st1["profiles"]))
+        self.assertTrue(any(p["agent"] == "agy" for p in st1["profiles"]))
+
+        # Removing agy:default symmetrically removes BOTH Stop hook and global read_file allow rule
+        agy_settings_path = self.fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+        self.assertTrue(any("read_file(" in r for r in json.loads(agy_settings_path.read_text(encoding="utf-8"))["permissions"]["allow"]))
+        self.assertTrue(remove_profile(self.paths, "agy", "default", home_dir=self.fake_home))
+        agy_hooks = json.loads((self.fake_home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertNotIn("agent-hub", agy_hooks)
+        agy_allow = json.loads(agy_settings_path.read_text(encoding="utf-8"))["permissions"]["allow"]
+        self.assertEqual(agy_allow, ["read_file(/tmp/other)"])
+
+        # Re-running setup does NOT re-add removed agy profile
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+        st2 = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertFalse(any(p["agent"] == "agy" for p in st2["profiles"]))
+
+        # Interactive `profile add` scans unregistered candidates (.claude-work and agy) and installs on selection
+        prompts_iter = iter(["1", ""])  # pick #1 (.claude-work) and keep default alias "work"
+        lines: list[str] = []
+        added = add_profile_interactive(
+            self.paths,
+            input_fn=lambda _: next(prompts_iter),
+            output_fn=lines.append,
+            home_dir=self.fake_home,
+        )
+        assert added is not None
+        self.assertEqual(added.agent, "claude")
+        self.assertEqual(added.name, "work")
+        self.assertTrue((self.fake_home / ".claude-work" / "settings.json").is_file())
+        self.assertTrue(any("agy:default" in ln for ln in lines), msg=lines)
+
+        # Later creating ~/.codex and adding it via `add_profile` works cleanly with default alias
+        (self.fake_home / ".codex").mkdir()
+        added_codex = add_profile(self.paths, "codex", "~/.codex", home_dir=self.fake_home)
+        self.assertEqual(added_codex.name, "default")
+        self.assertTrue((self.fake_home / ".codex" / "hooks.json").is_file())
+
+    def test_first_setup_with_agent_filter_registers_only_selected_agent(self) -> None:
+        res = setup_hub(self.paths, non_interactive=True, agent_filter="claude", home_dir=self.fake_home)
+        st = collect_status(self.paths, home_dir=self.fake_home)
+        self.assertEqual([(p["agent"], p["name"]) for p in st["profiles"]], [("claude", "default")])
+        self.assertFalse(any("codex:" in w or "agy:" in w for w in res["warnings"]))
+        # Codex and agy hooks were NOT installed
+        codex_hooks = json.loads((self.fake_home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertNotIn("Stop", codex_hooks.get("hooks", {}))
+        self.assertFalse((self.fake_home / ".gemini" / "config" / "hooks.json").exists())
+
+    def test_status_warns_only_for_missing_custom_profile_not_default_or_env(self) -> None:
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+        # Remove default ~/.codex dir -> should NOT emit missing profile warning
+        shutil.rmtree(self.fake_home / ".codex")
+        # Add a custom profile while it exists, then delete the dir -> SHOULD emit cleanup warning
+        ghost_dir = self.fake_home / ".claude-ghost"
+        ghost_dir.mkdir()
+        add_profile(self.paths, "claude", str(ghost_dir), name="ghost", home_dir=self.fake_home)
+        shutil.rmtree(ghost_dir)
+
+        prev_env = os.environ.get("CLAUDE_CONFIG_DIR")
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.fake_home / ".claude-unregistered")
+        try:
+            st = collect_status(self.paths, home_dir=self.fake_home)
+        finally:
+            if prev_env is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = prev_env
+
+        self.assertFalse(any("codex:default" in w and "does not exist" in w for w in st["warnings"]))
+        self.assertFalse(any("not in registered profiles" in w for w in st["warnings"]))
+        self.assertTrue(
+            any("profile claude:ghost path does not exist" in w and "hub profile remove claude ghost" in w for w in st["warnings"]),
+            msg=st["warnings"],
+        )
+
+    def test_status_handles_sandbox_permission_errors_without_false_missing(self) -> None:
+        setup_hub(self.paths, non_interactive=True, home_dir=self.fake_home)
+        token_file = self.fake_home / "notion_token.txt"
+        token_file.write_text("ntn_secret_value_123456", encoding="utf-8")
+        cfg = load_config(self.paths)
+        cfg.notion["data_source_id"] = "aaaabbbbccccddddeeeeffff00001111"
+        cfg.notion["token_path"] = str(token_file)
+        save_config(self.paths, cfg)
+        blocked_ws = self.fake_home / "blocked-ws"
+        blocked_ws.mkdir()
+        add_allowlist(self.paths, str(blocked_ws), mode="prefix")
+        blocked_prof = self.fake_home / ".claude-work"
+        add_profile(self.paths, "claude", str(blocked_prof), name="work")
+
+        blocked_targets = {
+            token_file.resolve(),
+            blocked_ws.resolve(),
+            blocked_prof.resolve(),
+            (blocked_prof / "settings.json").resolve(),
+            (self.fake_home / ".claude" / "settings.json").resolve(),
+            (self.fake_home / ".gemini" / "antigravity-cli" / "settings.json").resolve(),
+        }
+        orig_stat = Path.stat
+
+        def guarded_stat(path_self: Path, *args, **kwargs):
+            if path_self.resolve(strict=False) in blocked_targets:
+                raise PermissionError(1, "Operation not permitted", str(path_self))
+            return orig_stat(path_self, *args, **kwargs)
+
+        with patch.object(Path, "stat", autospec=True, side_effect=guarded_stat):
+            st = collect_status(self.paths, home_dir=self.fake_home)
+
+        self.assertEqual(st["default_db_status"], "inaccessible")
+        self.assertTrue(any("allowlist path inaccessible" in w for w in st["warnings"]), msg=st["warnings"])
+        self.assertFalse(any("allowlist path does not exist" in w for w in st["warnings"]), msg=st["warnings"])
+        self.assertTrue(any("profile claude:work path inaccessible" in w for w in st["warnings"]), msg=st["warnings"])
+        self.assertFalse(any("hub profile remove claude work" in w for w in st["warnings"]), msg=st["warnings"])
+
+        claude_def = next(p for p in st["profiles"] if p["agent"] == "claude" and p["name"] == "default")
+        self.assertIsNone(claude_def["registered"])
+        self.assertTrue(claude_def.get("inaccessible"))
+        agy_def = next(p for p in st["profiles"] if p["agent"] == "agy" and p["name"] == "default")
+        self.assertIsNone(agy_def["read_allow_rule"])
 
     def test_windows_user_path_helpers_and_env_ops(self) -> None:
         # Pure string helpers: case-insensitive dedup, trailing backslash normalization, clean prune
